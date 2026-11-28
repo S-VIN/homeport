@@ -48,11 +48,11 @@ pub struct Line {
     pub internal: bool,
 }
 /// The last [`KEEP`] lines of the core's log.
-pub static LINES: State<Vec<Line>> = State::new("logs.lines");
+pub static LINES: Live<Vec<Line>> = Live::new("logs.lines");
 /// The app's own lines since the last [`Clear`].
-pub static APP: State<Vec<logging::Entry>> = State::new("logs.app");
+pub static APP: Live<Vec<logging::Entry>> = Live::new("logs.app");
 /// The last app line [`Clear`] dropped.
-static CLEARED: State<u64> = State::new("logs.cleared");
+static CLEARED: Live<u64> = Live::new("logs.cleared");
 
 /// Forget the lines shown so far.
 pub struct Clear;

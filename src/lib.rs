@@ -14,6 +14,7 @@ pub fn catalog() -> Vec<&'static Plugin> {
         &plugin_routing::PLUGIN,
         &plugin_local_proxy::PLUGIN,
         &plugin_vless_inbound::PLUGIN,
+        &plugin_second_proxy::PLUGIN,
         &plugin_dns::PLUGIN,
         &plugin_statistics::PLUGIN,
         &plugin_logs::PLUGIN,

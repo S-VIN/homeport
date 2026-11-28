@@ -1,6 +1,5 @@
 [package]
 name = "homeport-remote"
-version = "0.2.0"
 edition = "2024"
 publish = false
 description = "Remote egui: run the UI on the host, paint it in a browser"

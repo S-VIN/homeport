@@ -8,7 +8,9 @@ INSERT INTO kernel_plugins (id, enabled) VALUES
 
 -- docker/compose.yaml: VLESS_DOMAIN, by default the panel's domain.
 -- Caddy owns port 80, so no HTTP redirect.
+-- Chain exit, once turned on, leaves from this machine: a node has no servers.
 INSERT INTO kernel_settings (id, json) VALUES
+  ('chain-exit.settings', json_object('direct', json('true'))),
   ('vless-inbound.settings', json_object(
     'enabled', json('true'),
     'domain', env('HOMEPORT_VLESS_DOMAIN'),

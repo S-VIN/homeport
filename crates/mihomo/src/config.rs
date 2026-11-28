@@ -271,6 +271,10 @@ pub struct Fragment {
     /// Names of this fragment in the user's words: proxies, groups, listeners
     /// and rules as the core reports them ([`Rule::reported`]). Not sent to the core.
     pub labels: Vec<(String, String)>,
+    /// Rules of one listener of this fragment, used instead of [`Fragment::rules`]
+    /// of all plugins for its connections (mihomo `sub-rules`). Without a final
+    /// `Match` the rest is blocked.
+    pub listener_rules: Vec<(String, Vec<Rule>)>,
 }
 impl Fragment {
     pub fn rules(stage: Stage, rules: impl IntoIterator<Item = Rule>) -> Self {
@@ -298,6 +302,8 @@ pub struct Config {
     pub sniff: bool,
     pub rule_providers: Vec<RuleProvider>,
     pub tun: Option<Tun>,
+    /// Listener name → its own rules ([`Fragment::listener_rules`]).
+    pub listener_rules: Vec<(String, Vec<Rule>)>,
 }
 
 impl Config {
@@ -357,6 +363,7 @@ impl Config {
             }
             cfg.proxies.extend(f.proxies);
             cfg.groups.extend(f.groups);
+            let f_listeners = f.listeners.len();
             for l in f.listeners {
                 if reserved(&l.name, "checks") || l.name == ROUTED {
                     return Err(format!("{owner}: listener name {} is reserved", l.name));
@@ -372,6 +379,18 @@ impl Config {
                     ));
                 }
                 cfg.listeners.push(l);
+            }
+            for (listener, rules) in f.listener_rules {
+                if !cfg.listeners[cfg.listeners.len() - f_listeners..]
+                    .iter()
+                    .any(|l| l.name == listener)
+                {
+                    return Err(format!("{owner}: rules for an unknown listener {listener}"));
+                }
+                if cfg.listener_rules.iter().any(|(l, _)| *l == listener) {
+                    return Err(format!("{owner}: listener {listener} has rules twice"));
+                }
+                cfg.listener_rules.push((listener, rules));
             }
             for (stage, rule) in f.rules {
                 if stage == Stage::System {
@@ -389,10 +408,15 @@ impl Config {
             Target::Proxy(n) | Target::Group(n) => names.contains(n),
             _ => true,
         };
-        if let Some(r) = cfg.rules.iter().find(|r| !known(r.target())) {
+        let all_rules = || {
+            cfg.rules
+                .iter()
+                .chain(cfg.listener_rules.iter().flat_map(|(_, r)| r))
+        };
+        if let Some(r) = all_rules().find(|r| !known(r.target())) {
             return Err(format!("A rule references an unknown target: {}", r.wire()));
         }
-        if let Some(r) = cfg.rules.iter().find(|r| matches!(r, Rule::RuleSet { name, .. } if !cfg.rule_providers.iter().any(|p| p.name == *name))) {
+        if let Some(r) = all_rules().find(|r| matches!(r, Rule::RuleSet { name, .. } if !cfg.rule_providers.iter().any(|p| p.name == *name))) {
             return Err(format!("A rule references an unknown rule set: {}", r.wire()));
         }
         for p in &cfg.proxies {
@@ -555,13 +579,13 @@ pub fn render(cfg: &Config, sys: &System<'_>, listeners: &[&Listener]) -> Value 
             &target,
         ));
         ls.push(json!({"name": format!("checks-{lane}"), "type": "socks", "listen": "127.0.0.1", "port": port,
-            "users": [{"username": "check", "password": sys.check_password}]}));
+            "users": [{"username": crate::socks::USER, "password": sys.check_password}]}));
         rules.push(format!("IN-NAME,checks-{lane},test-{lane}"));
     }
     if let Some(port) = sys.routed_port {
         ls.push(
             json!({"name": ROUTED, "type": "socks", "listen": "127.0.0.1", "port": port,
-            "users": [{"username": "check", "password": sys.check_password}]}),
+            "users": [{"username": crate::socks::USER, "password": sys.check_password}]}),
         );
     }
     for l in listeners {
@@ -575,6 +599,9 @@ pub fn render(cfg: &Config, sys: &System<'_>, listeners: &[&Listener]) -> Value 
             }
         };
         let mut v = json!({"name": l.name, "type": kind, "listen": l.listen.to_string(), "port": l.port, "udp": l.udp});
+        if cfg.listener_rules.iter().any(|(name, _)| *name == l.name) {
+            v["rule"] = json!(l.name);
+        }
         if !l.users.is_empty() {
             v["users"] = Value::Array(
                 l.users
@@ -614,7 +641,9 @@ pub fn render(cfg: &Config, sys: &System<'_>, listeners: &[&Listener]) -> Value 
     // Listeners bound to a non-loopback address are meant for other machines.
     let lan = listeners.iter().any(|l| !l.listen.is_loopback());
     // Looking up the app of a connection costs time: only with app rules.
-    let apps = cfg.rules.iter().any(|r| matches!(r, Rule::ProcessName(..)));
+    let apps = (cfg.rules.iter())
+        .chain(cfg.listener_rules.iter().flat_map(|(_, r)| r))
+        .any(|r| matches!(r, Rule::ProcessName(..)));
     let find_process = if apps { "strict" } else { "off" };
     let mut root = json!({
         "log-level": log_level(), "mode": "rule", "allow-lan": lan, "find-process-mode": find_process,
@@ -640,6 +669,18 @@ pub fn render(cfg: &Config, sys: &System<'_>, listeners: &[&Listener]) -> Value 
             })
             .collect();
         root["rule-providers"] = Value::Object(providers);
+    }
+    if !cfg.listener_rules.is_empty() {
+        let sub: serde_json::Map<String, Value> = (cfg.listener_rules.iter())
+            .map(|(name, rules)| {
+                let mut wire: Vec<String> = rules.iter().map(Rule::wire).collect();
+                if !rules.iter().any(|r| matches!(r, Rule::Match(_))) {
+                    wire.push("MATCH,REJECT".into());
+                }
+                (name.clone(), json!(wire))
+            })
+            .collect();
+        root["sub-rules"] = Value::Object(sub);
     }
     if !hosts.is_empty() {
         root["hosts"] = Value::Object(hosts);
@@ -880,5 +921,56 @@ mod tests {
         assert_eq!(doc["dns"]["enhanced-mode"], "fake-ip");
         assert_eq!(doc["hosts"]["nas.home"], "192.168.1.5");
         assert_eq!(doc["profile"]["store-fake-ip"], true);
+    }
+
+    #[test]
+    fn a_listener_can_have_its_own_rules() {
+        let l = Listener {
+            name: "own".into(),
+            kind: ListenerKind::Mixed,
+            listen: "127.0.0.1".parse().unwrap(),
+            port: 1,
+            udp: true,
+            users: vec![],
+            optional: true,
+        };
+        let own = |rules: Vec<Rule>| Fragment {
+            proxies: vec![proxy("a")],
+            listeners: vec![l.clone()],
+            listener_rules: vec![("own".into(), rules)],
+            ..Default::default()
+        };
+        let rules = vec![
+            Rule::Domain("example.org".into(), Target::Direct),
+            Rule::Match(Target::Proxy("a".into())),
+        ];
+        let main = Fragment::rules(Stage::Final, [Rule::Match(Target::Direct)]);
+        let cfg = Config::compose([("own", own(rules)), ("main", main)]).unwrap();
+        let sys = System {
+            controller: &json!({}),
+            check_ports: &[],
+            check_password: "p",
+            check_targets: &[],
+            routed_port: None,
+        };
+        let doc = render(&cfg, &sys, &[&l]);
+        assert_eq!(doc["listeners"][0]["rule"], "own");
+        assert_eq!(
+            doc["sub-rules"]["own"],
+            json!(["DOMAIN,example.org,DIRECT", "MATCH,a"])
+        );
+        assert_eq!(doc["rules"], json!(["MATCH,DIRECT"]));
+        // Without a final rule the rest is blocked; targets are checked.
+        let doc = render(
+            &Config::compose([("own", own(vec![]))]).unwrap(),
+            &sys,
+            &[&l],
+        );
+        assert_eq!(doc["sub-rules"]["own"], json!(["MATCH,REJECT"]));
+        let unknown = own(vec![Rule::Match(Target::Proxy("b".into()))]);
+        assert!(Config::compose([("own", unknown)]).is_err());
+        let mut elsewhere = own(vec![]);
+        elsewhere.listeners.clear();
+        assert!(Config::compose([("x", Fragment::listeners([l])), ("own", elsewhere)]).is_err());
     }
 }

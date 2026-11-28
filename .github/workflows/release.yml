@@ -1,23 +1,39 @@
 name: release
-# Manual only. Every package becomes its own artifact (one zip each);
-# the Docker image is published to GHCR only when asked.
+# Manual only. The version is `version` in Cargo.toml ([workspace.package]).
+# Without `release`: packages as artifacts (7 days) and the image as :edge.
+# With it: GitHub Release v<version> (created, or updated in place when it
+# exists: the tag moves to this commit, the files are replaced) and the image
+# as :<version> and :latest.
 on:
   workflow_dispatch:
     inputs:
-      docker:
-        description: Publish the Docker image to GHCR
+      release:
+        description: Publish GitHub Release v<version> from Cargo.toml (updates it if it exists)
         type: boolean
         default: false
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Never cancel a run halfway through publishing an image.
-  cancel-in-progress: ${{ !inputs.docker }}
+  # Never cancel a run halfway through publishing.
+  cancel-in-progress: false
 env:
   IMAGE_NAME: ghcr.io/s-vin/homeport
 
 jobs:
+  version:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - id: version
+        run: python3 -c "import tomllib; print('version=' + tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version'])" >> "$GITHUB_OUTPUT"
+
   # The browser client, built only when its sources change. It reaches the other
   # jobs through the cache, so it never shows up among the artifacts.
   web:
@@ -130,7 +146,6 @@ jobs:
   # The server binary is built on the runner with a warm cache; the image only copies it.
   docker:
     needs: web
-    if: inputs.docker
     name: docker-${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -192,25 +207,16 @@ jobs:
       - id: image
         run: echo "digest-${{ matrix.platform }}=${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
 
-  # One multi-platform tag: :latest from the default branch, the version for a v* tag,
-  # the branch name otherwise, plus sha-<commit>.
+  # One multi-platform image: :<version> and :latest for a release, :edge otherwise.
+  # Only after every package built, so :latest never runs ahead of the release.
   docker-publish:
-    needs: docker
+    needs: [version, packages, docker]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
       packages: write
     steps:
-      - id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=sha
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -219,10 +225,64 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish the tags
         env:
-          TAGS: ${{ steps.meta.outputs.tags }}
+          RELEASE: ${{ inputs.release }}
+          VERSION: ${{ needs.version.outputs.version }}
           AMD64: ${{ needs.docker.outputs.amd64 }}
           ARM64: ${{ needs.docker.outputs.arm64 }}
         run: |
-          args=()
-          while read -r tag; do [ -z "$tag" ] || args+=(--tag "$tag"); done <<< "$TAGS"
-          docker buildx imagetools create "${args[@]}" "$IMAGE_NAME@$AMD64" "$IMAGE_NAME@$ARM64"
+          if [ "$RELEASE" = true ]; then
+            tags=(--tag "$IMAGE_NAME:$VERSION" --tag "$IMAGE_NAME:latest")
+          else
+            tags=(--tag "$IMAGE_NAME:edge")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE_NAME@$AMD64" "$IMAGE_NAME@$ARM64"
+
+  # After every package and the image: a release never ships half the platforms.
+  release:
+    needs: [version, packages, docker-publish]
+    if: inputs.release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v${{ needs.version.outputs.version }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      # One folder per artifact: a package file, or the Windows portable folder.
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Release files
+        run: |
+          mkdir release
+          cd artifacts
+          for name in *; do
+            if [ -f "$name/$name" ]; then
+              mv "$name/$name" "../release/$name"
+            else
+              zip -qr "../release/$name.zip" "$name"
+            fi
+          done
+          cd ../release
+          sha256sum * > SHA256SUMS
+      - name: Publish
+        run: |
+          git tag -f "$TAG"
+          git push -f origin "refs/tags/$TAG"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+            # Files of the earlier build that this one no longer has.
+            gh release view "$TAG" --json assets -q '.assets[].name' | while read -r name; do
+              [ -e "release/$name" ] || gh release delete-asset "$TAG" "$name" -y
+            done
+            echo "Updated the existing release $TAG to $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh release create "$TAG" release/* --verify-tag --title "Homeport $VERSION" --generate-notes
+            echo "Created the release $TAG at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          fi

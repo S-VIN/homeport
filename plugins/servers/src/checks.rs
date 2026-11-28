@@ -135,7 +135,7 @@ pub struct Check {
 pub static CHECKS: Hook<(), Option<Check>> = Hook::new("servers.checks");
 /// The URL that shows a server works: the latency test and mihomo's failover
 /// open it (default: [`PROBE_URL`]); say, the first of the user's test URLs.
-pub static PROBE: Hook<(), Option<String>> = Hook::new("servers.probe");
+pub static PROBE: Hook<(), Option<String>> = Hook::exclusive("servers.probe");
 pub fn probe_url(snap: &Snapshot) -> String {
     snap.first(&PROBE, &()).unwrap_or_else(|| PROBE_URL.into())
 }
@@ -259,9 +259,9 @@ impl Default for TestSettings {
 pub static RESULTS: State<Vec<TestResult>> = State::new("servers.results");
 pub static TEST_SETTINGS: State<TestSettings> = State::new("servers.test-settings");
 /// True while Test all runs (rows keep their order meanwhile).
-pub static TESTING: State<bool> = State::new("servers.testing");
+pub static TESTING: Live<bool> = Live::new("servers.testing");
 /// Servers being tested right now (rows show a spinner).
-pub static IN_FLIGHT: State<Vec<Id>> = State::new("servers.in-flight");
+pub static IN_FLIGHT: Live<Vec<Id>> = Live::new("servers.in-flight");
 
 pub fn last_test(snap: &Snapshot, server: Id) -> Option<TestResult> {
     snap.get(&RESULTS).iter().find(|h| h.id == server).cloned()

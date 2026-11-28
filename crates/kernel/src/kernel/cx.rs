@@ -1,6 +1,7 @@
 //! [`Cx`]: what a handler, observer or job acts with; [`Input`] and [`Guard`]
 //! check that what it read still holds when it writes.
 use super::*;
+use crate::Live;
 /// Execution context of a handler, observer or job: who acts, plus access to
 /// state, other ops, the core and the job's progress/cancellation.
 #[derive(Clone)]
@@ -43,11 +44,11 @@ impl Cx {
         (self.k.ui_open)()
     }
     /// The latest value of a live state (see [`Setup::live`]).
-    pub fn live<T: Send + Sync + 'static>(&self, s: &State<T>) -> Arc<T> {
+    pub fn live<T: Send + Sync + 'static>(&self, s: &Live<T>) -> Arc<T> {
         self.k.snapshot().live(s)
     }
     /// Replace a live state this plugin owns; the UI repaints if it changed.
-    pub fn set_live<T: PartialEq + Send + Sync + 'static>(&self, s: &State<T>, value: T) {
+    pub fn set_live<T: PartialEq + Send + Sync + 'static>(&self, s: &Live<T>, value: T) {
         let cell = self.live_cell(s);
         let mut current = cell.0.write().unwrap();
         if **current != value {
@@ -59,7 +60,7 @@ impl Cx {
     /// Change a live state this plugin owns; the UI repaints if it changed.
     pub fn update_live<T: Clone + PartialEq + Send + Sync + 'static, R>(
         &self,
-        s: &State<T>,
+        s: &Live<T>,
         f: impl FnOnce(&mut T) -> R,
     ) -> R {
         let cell = self.live_cell(s);
@@ -77,7 +78,7 @@ impl Cx {
     /// servers being checked right now: `let _busy = cx.mark_live(&BUSY, id);`
     pub fn mark_live<T: Clone + PartialEq + Send + Sync + 'static>(
         &self,
-        s: &'static State<Vec<T>>,
+        s: &'static Live<Vec<T>>,
         item: T,
     ) -> LiveMark {
         self.update_live(s, |list| list.push(item.clone()));
@@ -86,7 +87,7 @@ impl Cx {
             cx.update_live(s, |list| list.retain(|x| *x != item))
         })))
     }
-    fn live_cell<T: Send + Sync + 'static>(&self, s: &State<T>) -> Arc<crate::state::Live<T>> {
+    fn live_cell<T: Send + Sync + 'static>(&self, s: &Live<T>) -> Arc<crate::state::LiveCell<T>> {
         let snap = self.k.snapshot();
         if let Some(me) = self.plugin {
             assert_eq!(
@@ -164,7 +165,7 @@ impl Cx {
         .label(spec.label)
         .quiet(spec.quiet)
     }
-    /// Start an op as a background job (see [`Op::job`] and [`crate::JobSpec::queue`]).
+    /// Start an op as a background job (see [`Op::job`] and [`crate::JobSpec::queued`]).
     pub fn spawn<O: Op>(&self, op: O) -> Result<RunId> {
         let spec = op.job().unwrap_or_else(|| {
             crate::JobSpec::keyed(crate::Id::random().to_string(), short_name::<O>())
@@ -324,10 +325,6 @@ impl Cx {
             core: self.k.core.clone(),
             kernel: self.k.clone(),
         }
-    }
-    /// Default direct HTTP client (no proxy, 30 s timeout).
-    pub fn http(&self) -> &reqwest::Client {
-        &self.k.http
     }
     /// A toast with the plugin's name, also written to the log.
     pub fn notify(&self, text: &str) {

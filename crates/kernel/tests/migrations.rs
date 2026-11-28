@@ -164,3 +164,117 @@ async fn a_table_that_differs_from_its_type_stops_the_start() {
         error.message
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_from_a_newer_homeport_are_refused() {
+    let newer = tempfile::tempdir().unwrap();
+    let host = Host::start(vec![&*V3], newer.path()).await.unwrap();
+    let exported = host.export_configuration().unwrap();
+    host.shutdown().await;
+    drop(host);
+
+    // An update rolled back: the older build does not know scripts 002–004.
+    let error = Host::start(vec![&*V1], newer.path())
+        .await
+        .err()
+        .expect("the database has scripts this build lacks");
+    // The same version (a development build) is not named.
+    assert!(
+        error.message.contains("saved by a newer Homeport"),
+        "{}",
+        error.message
+    );
+    // A newer one is.
+    let db = homeport_kernel::store::rusqlite::Connection::open(
+        newer.path().join("homeport-plugins.sqlite3"),
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE kernel_settings SET json = '\"99.0.0\"' WHERE id = 'kernel.version'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let error = Host::start(vec![&*V1], newer.path())
+        .await
+        .err()
+        .expect("still refused");
+    assert!(
+        error.message.contains("saved by Homeport 99.0.0"),
+        "{}",
+        error.message
+    );
+
+    let older = tempfile::tempdir().unwrap();
+    let host = Host::start(vec![&*V1], older.path()).await.unwrap();
+    let error = host
+        .prepare_import("newer.sqlite3".into(), &exported)
+        .err()
+        .expect("the file has scripts this build lacks");
+    assert!(
+        error.message.contains("Update Homeport"),
+        "{}",
+        error.message
+    );
+    host.shutdown().await;
+}
+
+/// A setting whose field `max` became `limit`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct OldConf {
+    max: u32,
+}
+static OLD_CONF: State<OldConf> = State::new("m.conf");
+const RENAME_LIMIT: (&str, &str) = (
+    "002-limit.sql",
+    "UPDATE kernel_settings
+     SET json = json_remove(json_set(json, '$.limit', json_extract(json, '$.max')), '$.max')
+     WHERE id = 'm.conf' AND json_valid(json);",
+);
+static OLD_SETTINGS: std::sync::LazyLock<Plugin> = std::sync::LazyLock::new(|| {
+    plugin(&[CREATE], |p| {
+        p.editable_setting(&OLD_CONF);
+        Ok(())
+    })
+});
+static NEW_SETTINGS: std::sync::LazyLock<Plugin> = std::sync::LazyLock::new(|| {
+    plugin(&[CREATE, RENAME_LIMIT], |p| {
+        p.setting(&CONF);
+        Ok(())
+    })
+});
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_moves_a_saved_setting_to_its_new_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::start(vec![&*OLD_SETTINGS], dir.path()).await.unwrap();
+    host.kernel()
+        .cx_for("m")
+        .call(Set {
+            state: &OLD_CONF,
+            value: OldConf { max: 7 },
+        })
+        .await
+        .unwrap();
+    let exported = host.export_configuration().unwrap();
+    host.shutdown().await;
+    drop(host);
+
+    // An update…
+    let host = Host::start(vec![&*NEW_SETTINGS], dir.path()).await.unwrap();
+    assert_eq!(*host.kernel().snapshot().get(&CONF), Conf { limit: 7 });
+    host.shutdown().await;
+    drop(host);
+
+    // …and an import of the old file into the new version.
+    let fresh = tempfile::tempdir().unwrap();
+    let host = Host::start(vec![&*NEW_SETTINGS], fresh.path())
+        .await
+        .unwrap();
+    let import = host
+        .prepare_import("old.sqlite3".into(), &exported)
+        .unwrap();
+    host.import_configuration(import).await.unwrap();
+    assert_eq!(*host.kernel().snapshot().get(&CONF), Conf { limit: 7 });
+    host.shutdown().await;
+}

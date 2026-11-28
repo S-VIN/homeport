@@ -89,62 +89,60 @@ fn body(ui: &mut egui::Ui, cx: &mut UiCx, snap: &Snapshot, current: Option<&Plan
     }
     // Like every page: the add bar and list first, then the settings.
     exits(ui, cx);
-    route_settings(ui, cx, snap, &settings);
+    warp(ui, cx, snap, &settings);
 }
 
-fn route_settings(ui: &mut egui::Ui, cx: &mut UiCx, snap: &Snapshot, settings: &Settings) {
+/// WARP: set it up, then it is one more exit to use, and optionally the
+/// fallback of the exit server in use.
+fn warp(ui: &mut egui::Ui, cx: &mut UiCx, snap: &Snapshot, settings: &Settings) {
     kit::settings_card(ui, |ui| {
-        let mut entry = settings.entry;
-        kit::settings_row(
-            ui,
-            "Reach the exit",
-            "Through the current server (two hops) or directly from this device. If the exit is unavailable, proxied traffic stops.",
-            |ui| {
-                if kit::segmented(
-                    ui,
-                    &mut entry,
-                    &[
-                        (Entry::Selected, "Via current server"),
-                        (Entry::Direct, "Directly"),
-                    ],
-                ) {
-                    cx.update("entry", &SETTINGS, move |s| s.entry = entry);
-                }
-            },
-        );
-        match &*snap.get(&WARP_ACCOUNT) {
-            None => kit::settings_row(
+        if snap.get(&WARP_ACCOUNT).is_none() {
+            kit::settings_row(
                 ui,
                 "Cloudflare WARP",
                 "A free exit on a Cloudflare address, or a fallback when the exit server is down",
+                |ui| drop(cx.job_button(ui, Icon::Add, "Set up WARP", true, || SetUpWarp)),
+            );
+            return;
+        }
+        let pal = kit::colors(ui);
+        let on = settings.warp_exit;
+        kit::settings_row(
+            ui,
+            "Cloudflare WARP",
+            "A free exit on a Cloudflare address",
+            |ui| {
+                if kit::Button::ghost("Remove").show(ui).clicked() {
+                    cx.submit("remove-warp", RemoveWarp);
+                }
+                let (label, op) = match on {
+                    true => ("Turn off", None),
+                    false => ("Use", Some(UseWarp)),
+                };
+                if kit::Button::ghost(label).show(ui).clicked() {
+                    match op {
+                        Some(op) => cx.submit("use", op),
+                        None => cx.submit("use", Use(None)),
+                    }
+                }
+                if on {
+                    kit::icon(ui, Icon::Connected, 16., pal.success);
+                }
+            },
+        );
+        // A fallback only means something behind an exit server.
+        if !on && active(snap).is_some() {
+            let mut backup = settings.warp_backup;
+            kit::settings_row(
+                ui,
+                "Use WARP if the exit fails",
+                "While the exit server does not answer, traffic leaves through WARP instead of stopping.",
                 |ui| {
-                    cx.job_button(ui, Icon::Add, "Set up WARP", true, || SetUpWarp);
+                    if kit::toggle(ui, &mut backup, "").changed() {
+                        cx.update("warp-backup", &SETTINGS, move |s| s.warp_backup = backup);
+                    }
                 },
-            ),
-            Some(_) => {
-                let mut use_warp = settings.warp;
-                kit::settings_row(
-                    ui,
-                    "Cloudflare WARP",
-                    "If exit fails: used when the exit server does not answer. Always: WARP is the exit",
-                    |ui| {
-                        if kit::Button::ghost("Remove").show(ui).clicked() {
-                            cx.submit("remove-warp", RemoveWarp);
-                        }
-                        if kit::segmented(
-                            ui,
-                            &mut use_warp,
-                            &[
-                                (WarpUse::Off, "Off"),
-                                (WarpUse::Backup, "If exit fails"),
-                                (WarpUse::Only, "Always"),
-                            ],
-                        ) {
-                            cx.update("warp", &SETTINGS, move |s| s.warp = use_warp);
-                        }
-                    },
-                );
-            }
+            );
         }
     });
 }
@@ -168,7 +166,7 @@ fn exits(ui: &mut egui::Ui, cx: &mut UiCx) {
         )
         .leading("", 16., |ui, cx, e: &Exit| {
             let pal = kit::colors(ui);
-            let on = *cx.get(&ACTIVE) == Some(e.id);
+            let on = *cx.get(&ACTIVE) == Some(e.id) && !cx.get(&SETTINGS).warp_exit;
             kit::icon(
                 ui,
                 if on { Icon::Connected } else { Icon::Circle },
@@ -182,7 +180,7 @@ fn exits(ui: &mut egui::Ui, cx: &mut UiCx) {
         .column(Field::text("Address", Exit::address).width(150.))
         .column(
             Field::custom("", 84., |ui, cx, e: &Exit| {
-                let on = *cx.get(&ACTIVE) == Some(e.id);
+                let on = *cx.get(&ACTIVE) == Some(e.id) && !cx.get(&SETTINGS).warp_exit;
                 let (label, next) = if on {
                     ("Turn off", None)
                 } else {
@@ -218,14 +216,7 @@ fn status(p: &mut Setup) {
             "Traffic leaves through the exit server",
         );
     });
-    p.fill(&PANELS, "exit", 15, |ui, cx, _| {
-        let snap = cx.snapshot().clone();
-        let Some(e) = plan(&snap) else { return };
-        homeport_kernel::shell::panel_title_page(ui, cx, "Chain exit", &PLUGIN);
-        route_line(ui, &snap, &e);
-        let (text, tone) = latency_text(&snap);
-        kit::tone_text(ui, text, tone);
-    });
+    // The connection card says the second hop; the route and its latency are on the page.
     p.fill(&servers::CONNECTION, "exit", 40, |ui, cx, _| {
         let Some(e) = plan(cx.snapshot()) else {
             return;

@@ -51,6 +51,10 @@ pub(crate) struct Core {
     pub(crate) home: std::path::PathBuf,
 }
 
+/// A core that crashed after running this long is restarted on its own;
+/// one that dies sooner needs the user (it would only crash again).
+const STABLE: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub(crate) fn compose(reg: &Registry, snap: &Snapshot) -> Result<(Config, Labels)> {
     let mut labels = Vec::new();
     let cfg = Config::compose(reg.fragments.iter().map(|(p, f)| {
@@ -187,6 +191,20 @@ impl Core {
         }
         Ok(())
     }
+    /// Start again after a crash, as before: a tunnel the system refused
+    /// stays off, so no administrator prompt appears out of the blue.
+    pub async fn revive(&self, reg: &Registry, snap: &Snapshot) -> Result<()> {
+        let Some(refused) = self.status().tun_error else {
+            return self.start(reg, snap).await;
+        };
+        let cfg = self.compose(reg, snap).map(|mut cfg| {
+            cfg.tun = None;
+            cfg
+        });
+        self.restart(cfg).await?;
+        self.set(|s| s.tun_error = Some(refused));
+        Ok(())
+    }
     /// Stop the process and start one for `cfg`. A tunnel needs administrator
     /// rights, asked from the system for each such process; when that fails
     /// the core starts without the tunnel and the reason is returned.
@@ -288,18 +306,25 @@ impl Core {
         }
         Ok(())
     }
-    pub async fn monitor(&self) {
+    /// Notice a core that stopped by itself. Returns true when it should be
+    /// started again: it had run a while (no restart loop for a core that
+    /// dies at once) and needs no administrator prompt.
+    pub async fn monitor(&self) -> bool {
         let mut proc = self.proc.lock().await;
-        if proc.as_mut().is_some_and(|m| !m.alive()) {
-            *proc = None;
-            log::error!("Mihomo stopped unexpectedly");
-            self.set(|s| {
-                s.state = CoreState::Failed(
-                    "Mihomo stopped. Restart the core to restore the saved configuration.".into(),
-                );
-                s.listener_errors.clear();
-            });
+        let Some(mut m) = proc.take_if(|m| !m.alive()) else {
+            return false;
+        };
+        match m.output().await {
+            out if out.is_empty() => log::error!("Mihomo stopped unexpectedly"),
+            out => log::error!("Mihomo stopped unexpectedly:\n{out}"),
         }
+        self.set(|s| {
+            s.state = CoreState::Failed(
+                "Mihomo stopped. Restart the core to restore the saved configuration.".into(),
+            );
+            s.listener_errors.clear();
+        });
+        !m.elevated() && m.uptime() >= STABLE
     }
     pub async fn force_next(&self) {
         if let Some(m) = self.proc.lock().await.as_mut() {
@@ -339,10 +364,37 @@ impl Core {
 /// through `target`; ordinary traffic is not affected. Up to
 /// [`mihomo::CHECK_LANES`] leases run at the same time.
 pub struct Lease {
-    core: Arc<Core>,
     http: reqwest::Client,
-    lane: usize,
-    permit: Option<OwnedSemaphorePermit>,
+    lane: Option<Lane>,
+}
+/// A taken lane and its permit. Dropping it returns both at once, so no
+/// cancelled or panicking task can free the permit and lose the lane.
+struct Lane {
+    core: Arc<Core>,
+    index: usize,
+    _permit: OwnedSemaphorePermit,
+}
+impl Drop for Lane {
+    fn drop(&mut self) {
+        // Runs before the permit is dropped: the lane is back first.
+        let mut free = self.core.free.lock().unwrap_or_else(|p| p.into_inner());
+        free.push(self.index);
+    }
+}
+impl Lane {
+    /// Route the lane back to REJECT in a task of its own: a caller that
+    /// gives up waiting does not stop it.
+    fn reset(self) -> Option<tokio::task::JoinHandle<()>> {
+        // No runtime left (the app is exiting): mihomo is going away too.
+        let rt = tokio::runtime::Handle::try_current().ok()?;
+        Some(rt.spawn(async move {
+            let index = self.index;
+            let _ = self
+                .core
+                .with(async |m| m.route_checks(index, None).await)
+                .await;
+        }))
+    }
 }
 impl Lease {
     pub fn http(&self) -> &reqwest::Client {
@@ -350,28 +402,17 @@ impl Lease {
     }
     /// Route the lane back to REJECT, then let the next lease use it.
     pub async fn release(mut self) {
-        if let Some(permit) = self.permit.take() {
-            self.core.reset_lane(self.lane, permit).await;
+        if let Some(reset) = self.lane.take().and_then(Lane::reset) {
+            let _ = reset.await;
         }
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        // Cancelled before `release`: reset the route before the lane is reused.
-        if let Some(permit) = self.permit.take() {
-            let (core, lane) = (self.core.clone(), self.lane);
-            // No runtime left (the app is exiting): mihomo is going away too.
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move { core.reset_lane(lane, permit).await });
-            }
+        // Dropped before `release` (an error, a cancelled check): reset too.
+        if let Some(lane) = self.lane.take() {
+            lane.reset();
         }
-    }
-}
-impl Core {
-    async fn reset_lane(&self, lane: usize, permit: OwnedSemaphorePermit) {
-        let _ = self.with(async |m| m.route_checks(lane, None).await).await;
-        self.free.lock().unwrap().push(lane);
-        drop(permit);
     }
 }
 
@@ -408,26 +449,28 @@ impl CoreApi {
             .acquire_owned()
             .await
             .map_err(|_| Error::msg("Mihomo is stopping."))?;
-        let lane = self
+        let index = self
             .core
             .free
             .lock()
-            .unwrap()
-            .pop()
-            .expect("a free lane for every permit");
+            .unwrap_or_else(|p| p.into_inner())
+            .pop();
+        let index = index.ok_or_else(|| Error::msg("No check lane is free."))?;
         // From here on the lease owns the lane: dropping it (an error, or the
         // caller giving up while routing) resets and returns the lane.
         let mut lease = Lease {
-            core: self.core.clone(),
             http,
-            lane,
-            permit: Some(permit),
+            lane: Some(Lane {
+                core: self.core.clone(),
+                index,
+                _permit: permit,
+            }),
         };
         lease.http = self
             .core
             .with(async move |m| {
-                m.route_checks(lane, Some(target)).await?;
-                m.check_client(lane)
+                m.route_checks(index, Some(target)).await?;
+                m.check_client(index)
             })
             .await?;
         Ok(lease)
@@ -512,34 +555,38 @@ impl CoreApi {
     pub async fn routed_http(&self) -> Result<reqwest::Client> {
         self.core.with(async |m| m.routed_client()).await
     }
-    /// Send a request directly (giving up quickly where `what` is blocked), then
-    /// through the ordinary route. `send` builds the request on the given client.
-    pub async fn direct_or_routed<F, Fut>(&self, what: &str, send: F) -> Result<reqwest::Response>
+    /// TCP connection to `host:port` that follows the ordinary rules, like
+    /// user traffic (for servers that cannot be reached directly).
+    pub async fn routed_tcp(&self, host: &str, port: u16) -> Result<tokio::net::TcpStream> {
+        let socks = self.core.with(async |m| Ok(m.routed_socks())).await?;
+        socks
+            .connect(host, port)
+            .await
+            .map_err(|e| Error::msg(format!("Cannot reach {host} through the proxy: {e}")))
+    }
+    /// Every request of the app to the internet: run `request` on a direct
+    /// client (giving up quickly where the site is blocked), then on one that
+    /// goes through the active connection, like user traffic. A failure with
+    /// its own code (the site answered with a reason) or a cancellation is final.
+    pub async fn direct_or_routed<T, F, Fut>(&self, request: F) -> Result<T>
     where
         F: Fn(reqwest::Client) -> Fut,
-        Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+        Fut: std::future::Future<Output = Result<T>>,
     {
         let direct = crate::mihomo::http()
             .no_proxy()
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|e| Error::msg(e.to_string()))?;
-        let direct_error = match send(direct).await.and_then(|r| r.error_for_status()) {
-            Ok(r) => return Ok(r),
-            Err(e) => e,
+        let direct = request(direct).await;
+        match &direct {
+            Err(e) if e.code == "error" => {}
+            _ => return direct,
+        }
+        let Ok(routed) = self.routed_http().await else {
+            return direct;
         };
-        let routed = self
-            .routed_http()
-            .await
-            .map_err(|_| Error::msg(format!("Cannot reach {what}: {direct_error}")))?;
-        send(routed)
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| {
-                Error::msg(format!(
-                    "Cannot reach {what} directly or through the selected server: {e}"
-                ))
-            })
+        request(routed).await
     }
     /// Rule sets known to the core, by name.
     pub async fn rule_providers(
@@ -559,10 +606,6 @@ impl CoreApi {
             .update_rule_provider(name)
             .await
             .map_err(Error::msg)
-    }
-    /// The core executable that runs (an installed update or the bundled one).
-    pub fn executable(&self) -> std::path::PathBuf {
-        mihomo::executable(&self.core.home)
     }
     /// Whether the tunnel is up in the running core.
     pub async fn tun_enabled(&self) -> Result<bool> {

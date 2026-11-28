@@ -32,19 +32,75 @@ fn text_input(
     // field ends where the layout planned (aligned with the cards below).
     let stroke = ui.visuals().widgets.inactive.bg_stroke.width;
     let width = (width * super::settings::stretch(ui) - 2. * stroke).max(24.);
-    ui.push_id(id, |ui| {
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .desired_width(width)
-                // Keep the asked width when the row is short of room: a layout
-                // that measures its controls must see their real size.
-                .min_size(vec2(width, CONTROL))
-                .hint_text(placeholder)
-                .password(secret)
-                .margin(egui::Margin::symmetric(8, 5)),
-        )
-    })
-    .inner
+    let r = ui
+        .push_id(id, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .desired_width(width)
+                    // Keep the asked width when the row is short of room: a layout
+                    // that measures its controls must see their real size.
+                    .min_size(vec2(width, CONTROL))
+                    .hint_text(placeholder)
+                    .password(secret)
+                    .margin(egui::Margin::symmetric(8, 5)),
+            )
+        })
+        .inner;
+    // Inside an [`invalid_scope`]: the first field says why.
+    let unsaid = ui.data_mut(
+        |d| match d.get_temp_mut_or_default::<Option<Wrong>>(wrong_id()) {
+            Some(w) if !w.said => {
+                w.said = true;
+                Some(w.text.clone())
+            }
+            _ => None,
+        },
+    );
+    if let Some(text) = unsaid {
+        say(ui, &r, &text);
+    }
+    r
+}
+
+/// The error of the [`invalid_scope`] being drawn.
+#[derive(Clone, Default)]
+struct Wrong {
+    text: String,
+    said: bool,
+}
+fn wrong_id() -> egui::Id {
+    egui::Id::unique("kit-wrong")
+}
+
+/// Say why `field` is wrong without moving anything: beside the field in a
+/// settings row, else floating right under it.
+fn say(ui: &mut Ui, field: &Response, text: &str) {
+    if let Some(slot) = ui.data(|d| d.get_temp::<egui::Id>(super::settings::wrong_slot())) {
+        ui.data_mut(|d| d.insert_temp(slot, text.to_owned()));
+        return;
+    }
+    // Scrolled out of view: no message over the page header.
+    if !ui.clip_rect().intersects(field.rect) {
+        return;
+    }
+    let p = theme::palette(ui);
+    let width = field.rect.width().max(220.);
+    egui::Area::new(field.id.with("kit-wrong"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(field.rect.left_bottom() + vec2(0., 3.))
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(p.background)
+                .stroke(Stroke::new(1., p.tint(p.danger, 0.4)))
+                .corner_radius(RADIUS_CONTROL)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_max_width(width);
+                    let text = RichText::new(text).size(theme::SMALL).color(p.danger);
+                    ui.add(egui::Label::new(text).wrap());
+                });
+        });
 }
 
 /// Combo box over a closed set of values. Returns true when changed.
@@ -129,12 +185,10 @@ pub fn field(
     checked_field(ui, id, saved, placeholder, width, |s| {
         Ok::<_, String>(s.to_owned())
     })
-    .ok()
-    .flatten()
 }
-/// [`field`] whose text must pass `check` ([`port`]): a wrong value stays in
-/// the field, outlined in red, and comes back as `Err` (shown by
-/// [`field_error`] under the row) until it is fixed or Escape restores it.
+/// [`field`] whose text must pass `check` ([`port`]): the checked value comes
+/// back once; a wrong one stays in the field, outlined in red with the reason
+/// beside it, until it is fixed or Escape restores the saved value.
 pub fn checked_field<T, E: Into<String>>(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
@@ -142,7 +196,7 @@ pub fn checked_field<T, E: Into<String>>(
     placeholder: &str,
     width: f32,
     check: impl FnOnce(&str) -> Result<T, E>,
-) -> Result<Option<T>, String> {
+) -> Option<T> {
     let key = egui::Id::unique(("kit-field", &id));
     let wrong = key.with("error");
     let mut draft: String = ui
@@ -172,13 +226,11 @@ pub fn checked_field<T, E: Into<String>>(
     } else {
         ui.data_mut(|d| d.remove::<String>(key));
     }
-    match ui.data(|d| d.get_temp::<String>(wrong)) {
-        Some(e) => {
-            invalid(ui, &r);
-            Err(e)
-        }
-        None => Ok(out),
+    if let Some(e) = ui.data(|d| d.get_temp::<String>(wrong)) {
+        outline(ui, &r);
+        say(ui, &r, &e);
     }
+    out
 }
 /// A port number from 1 to 65535.
 pub fn port(text: &str) -> Result<u16, String> {
@@ -187,8 +239,7 @@ pub fn port(text: &str) -> Result<u16, String> {
         _ => Err("Enter a port from 1 to 65535.".into()),
     }
 }
-/// Outline a field whose value is wrong; [`field_error`] says why.
-pub fn invalid(ui: &Ui, field: &Response) {
+fn outline(ui: &Ui, field: &Response) {
     ui.painter().rect_stroke(
         field.rect,
         theme::RADIUS_CONTROL,
@@ -196,24 +247,51 @@ pub fn invalid(ui: &Ui, field: &Response) {
         egui::StrokeKind::Inside,
     );
 }
-/// Draw `add` with every field outlined as [`invalid`] when `invalid`: for a
-/// row of fields whose one error [`field_error`] shows under it.
-pub fn invalid_scope<R>(ui: &mut Ui, invalid: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope(|ui| {
-        if invalid {
-            let stroke = egui::Stroke::new(1., theme::palette(ui).danger);
-            let v = ui.visuals_mut();
-            (v.widgets.inactive.bg_stroke, v.widgets.hovered.bg_stroke) = (stroke, stroke);
-            // Also while typing in it.
-            v.selection.stroke = stroke;
-        }
-        add(ui)
-    })
-    .inner
+/// The one way to show wrong input (not a toast): with an `error`, every
+/// field `add` draws is outlined in red and the first one says why, beside it
+/// in a settings row or floating under it, so nothing below moves.
+/// `kit::invalid_scope(ui, error.as_deref(), |ui| kit::input(ui, "link", &mut link, "Link", w))`
+pub fn invalid_scope<R>(ui: &mut Ui, error: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let wrong = error.map(|text| Wrong {
+        text: text.to_owned(),
+        said: false,
+    });
+    let outer = ui.data_mut(|d| {
+        let outer = d.get_temp::<Option<Wrong>>(wrong_id()).flatten();
+        d.insert_temp(wrong_id(), wrong);
+        outer
+    });
+    // A scope with or without the error: the same spacing either way.
+    let inner = ui
+        .scope(|ui| {
+            if error.is_some() {
+                let stroke = egui::Stroke::new(1., theme::palette(ui).danger);
+                let v = ui.visuals_mut();
+                (v.widgets.inactive.bg_stroke, v.widgets.hovered.bg_stroke) = (stroke, stroke);
+                // Also while typing in it.
+                v.selection.stroke = stroke;
+            }
+            add(ui)
+        })
+        .inner;
+    ui.data_mut(|d| d.insert_temp(wrong_id(), outer));
+    inner
 }
-/// What is wrong with the fields of the row above, right under it, with an
-/// optional action that fixes it ("Retry"); true when the action is clicked.
-/// The one way to show a wrong input: not a toast.
+/// Why a form as a whole failed (could not connect, could not save), after
+/// its buttons: one line, cut with "…" and whole on hover, so nothing moves.
+pub fn form_error(ui: &mut Ui, text: &str) -> Response {
+    let ink = theme::palette(ui).danger;
+    let (r, cut) = text_label_with_elision(
+        ui,
+        RichText::new(text).size(theme::SMALL).color(ink),
+        false,
+        false,
+    );
+    if cut { r.on_hover_text(text) } else { r }
+}
+/// A problem that is not a wrong input (a port another app holds), under the
+/// row it is about, with an optional action that fixes it ("Retry"); true
+/// when the action is clicked. Wrong input goes through [`invalid_scope`].
 pub fn field_error(ui: &mut Ui, text: &str, action: Option<&str>) -> bool {
     ui.add_space(-theme::SPACE_S);
     let clicked = ui

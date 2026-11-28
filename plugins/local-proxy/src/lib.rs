@@ -45,10 +45,10 @@ impl Proxy {
 }
 pub static PROXY: State<Proxy> = State::new("local-proxy.settings");
 /// Whether the tunnel is up (`None` until checked).
-pub static TUN_UP: State<Option<bool>> = State::new("local-proxy.tun-up");
+pub static TUN_UP: Live<Option<bool>> = Live::new("local-proxy.tun-up");
 /// Result of the last system proxy change: what was set, or why it failed.
-pub static SYSTEM_PROXY: State<Option<std::result::Result<String, String>>> =
-    State::new("local-proxy.system-proxy");
+pub static SYSTEM_PROXY: Live<Option<std::result::Result<String, String>>> =
+    Live::new("local-proxy.system-proxy");
 
 /// Save the address and login (checked first; an empty password keeps the saved one).
 pub struct SaveProxy(pub Proxy);

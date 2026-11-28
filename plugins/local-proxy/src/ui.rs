@@ -184,25 +184,25 @@ impl ProxyPage {
                     "0.0.0.0 accepts other devices on your network",
                     |ui| {
                         // Copy after the value, as everywhere in Settings.
-                        let wrong = self.error.as_ref().and_then(|e| e.0);
-                        let r = kit::input(ui, "ip", &mut draft.ip, "127.0.0.1", IP);
+                        let wrong = |field| match &self.error {
+                            Some((f, e)) if *f == Some(field) => Some(e.as_str()),
+                            _ => None,
+                        };
+                        let r = kit::invalid_scope(ui, wrong(Field::Ip), |ui| {
+                            kit::input(ui, "ip", &mut draft.ip, "127.0.0.1", IP)
+                        });
                         enter |= kit::submitted(ui, &r);
-                        if wrong == Some(Field::Ip) {
-                            kit::invalid(ui, &r);
-                        }
-                        let r = kit::input(ui, "port", &mut draft.port, "Port", PORT);
+                        let r = kit::invalid_scope(ui, wrong(Field::Port), |ui| {
+                            kit::input(ui, "port", &mut draft.port, "Port", PORT)
+                        });
                         enter |= kit::submitted(ui, &r);
-                        if wrong == Some(Field::Port) {
-                            kit::invalid(ui, &r);
-                        }
                         copy_button(ui, cx, saved);
                     },
                 );
-                // Under the address: an edit that can't be saved, or why the
-                // core could not open the port (retried once it is free).
-                if let Some((_, e)) = &self.error {
-                    kit::field_error(ui, e, None);
-                } else if saved.enabled
+                // Under the address: why the core could not open the port
+                // (retried once it is free).
+                if self.error.is_none()
+                    && saved.enabled
                     && let Some(e) = error(&cx.core_status())
                     && kit::field_error(ui, &e, Some("Retry"))
                 {
@@ -232,17 +232,22 @@ impl ProxyPage {
             let dirty = draft != Draft::of(saved);
             if dirty {
                 ui.add_space(theme::SPACE_M);
-                // On the right, under the controls they apply.
+                // Under the fields, from the left, like every form's.
                 let (save, cancel) = ui
                     .allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), theme::CONTROL),
-                        egui::Layout::right_to_left(egui::Align::Center),
+                        egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             let save = kit::Button::primary("Save")
                                 .enabled(!busy)
                                 .show(ui)
                                 .clicked();
-                            (save, kit::Button::ghost("Cancel").show(ui).clicked())
+                            let cancel = kit::Button::ghost("Cancel").show(ui).clicked();
+                            // Why the save failed, when no one field is wrong.
+                            if let Some((None, e)) = &self.error {
+                                kit::form_error(ui, e);
+                            }
+                            (save, cancel)
                         },
                     )
                     .inner;

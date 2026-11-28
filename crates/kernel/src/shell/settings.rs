@@ -63,10 +63,18 @@ pub(super) fn settings(ui: &mut egui::Ui, cx: &mut UiCx) {
     // Rows like every other section: the name left, the value and its
     // actions at the right edge.
     kit::settings_card(ui, |ui| {
+        let update = cx.k.update();
         kit::settings_row(ui, "Version", "", |ui| {
-            ui.label(format!("Homeport {}", env!("CARGO_PKG_VERSION")));
+            ui.label(format!("Homeport {}", crate::updates::VERSION));
+            if let Some(u) = update {
+                ui.hyperlink_to(format!("Download {}", u.version), u.url);
+            }
         });
-        core_row(ui, cx, &status);
+        let core = crate::updates::version_of(&status.version.clone().unwrap_or_default())
+            .map(|v| v.iter().map(u32::to_string).collect::<Vec<_>>().join("."));
+        kit::settings_row(ui, "Core", "", |ui| {
+            ui.label(core.map_or_else(|| "Offline".to_owned(), |v| format!("mihomo {v}")));
+        });
         let dir = cx.k.data_dir.display().to_string();
         kit::settings_row(ui, "Data folder", "", |ui| {
             ui.allocate_ui_with_layout(
@@ -88,7 +96,7 @@ pub(super) fn configuration(ui: &mut egui::Ui, cx: &mut UiCx) {
     use crate::configuration::FileAction;
     kit::page_header(ui, "Settings", "", |ui| {
         if kit::Button::secondary("Import…")
-            .icon(Icon::Up)
+            .icon(Icon::Import)
             .enabled(!cx.s.file_busy)
             .show(ui)
             .clicked()
@@ -97,7 +105,7 @@ pub(super) fn configuration(ui: &mut egui::Ui, cx: &mut UiCx) {
             cx.s.file_busy = true;
         }
         if kit::Button::secondary("Export…")
-            .icon(Icon::Down)
+            .icon(Icon::Export)
             .enabled(!cx.s.file_busy)
             .show(ui)
             .on_hover_text("Includes links and credentials.")
@@ -137,82 +145,4 @@ pub(super) fn configuration(ui: &mut egui::Ui, cx: &mut UiCx) {
             }
         });
     }
-}
-
-/// The core version with update actions: check, update, or go back to the bundled core.
-pub(super) fn core_row(ui: &mut egui::Ui, cx: &mut UiCx, status: &crate::core::CoreStatus) {
-    let k = cx.k.clone();
-    let running = k
-        .board()
-        .runs
-        .iter()
-        .find(|r| r.key == "kernel/core-update" && r.phase.active())
-        .cloned();
-    let updates = k.core_updates();
-    let installed = updates.installed;
-    let current = status.version.clone().unwrap_or_default();
-    let version = crate::updates::version_of(&current)
-        .map(|v| v.iter().map(u32::to_string).collect::<Vec<_>>().join("."));
-    let label = match &version {
-        Some(v) if installed => format!("mihomo {v} · updated"),
-        Some(v) => format!("mihomo {v}"),
-        None => "Offline".to_owned(),
-    };
-    let available = updates
-        .latest
-        .as_ref()
-        .filter(|r| crate::updates::newer(&r.version, &current))
-        .cloned();
-    // The version and its actions; under the name, when it was last checked.
-    let checked = match (updates.checked, &available, &running) {
-        (Some(at), None, None) => Some(format!("Up to date · checked {}", kit::age(at))),
-        _ => None,
-    };
-    let left = |ui: &mut egui::Ui| {
-        ui.label(RichText::new("Core").color(kit::colors(ui).foreground));
-        if let Some(checked) = checked {
-            kit::hint(ui, checked);
-        }
-    };
-    kit::settings_item(ui, "Core", left, |ui| {
-        ui.label(&label);
-        let result = if let Some(run) = &running {
-            let text = match run.total {
-                Some(total) if total > 0 => format!("{}%", run.done * 100 / total),
-                _ => "Working…".to_owned(),
-            };
-            kit::spinner(ui);
-            kit::caption(ui, text);
-            Ok(())
-        } else if let Some(r) = &available {
-            if kit::Button::secondary(&format!("Update to {}", r.version))
-                .show(ui)
-                .clicked()
-            {
-                k.install_core_update()
-            } else {
-                Ok(())
-            }
-        } else {
-            let mut result = Ok(());
-            if installed
-                && kit::Button::ghost("Use bundled")
-                    .show(ui)
-                    .on_hover_text("Remove the update and run the core shipped with Homeport")
-                    .clicked()
-            {
-                result = k.remove_core_update();
-            }
-            if kit::Button::secondary("Check for update")
-                .show(ui)
-                .clicked()
-            {
-                result = k.check_core_update();
-            }
-            result
-        };
-        if let Err(e) = result {
-            k.notify_error("Core update", &e.message);
-        }
-    });
 }

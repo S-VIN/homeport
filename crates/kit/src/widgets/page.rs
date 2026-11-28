@@ -654,14 +654,17 @@ pub fn banner(ui: &mut Ui, tone: Tone, text: &str, action_label: Option<&str>) -
         .inner_margin(egui::Margin::symmetric(INSET as i8, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 let icon_kind = match tone {
                     Tone::Danger => Icon::Error,
                     Tone::Warning => Icon::Warning,
                     Tone::Success => Icon::Connected,
                     _ => Icon::Info,
                 };
-                icon(ui, icon_kind, 16., ink);
+                // Centered on the first line of the text, which may wrap.
+                let line = ui.text_style_height(&egui::TextStyle::Body);
+                let (rect, _) = ui.allocate_exact_size(vec2(16., line), Sense::hover());
+                crate::icons::paint_sized(ui.painter(), rect.center(), icon_kind, 16., ink);
                 let action_w = if action_label.is_some() { 110. } else { 0. };
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width() - action_w, 0.),
@@ -671,7 +674,9 @@ pub fn banner(ui: &mut Ui, tone: Tone, text: &str, action_label: Option<&str>) -
                     },
                 );
                 if let Some(a) = action_label {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Only as tall as a button: a layout of its own fills the page.
+                    let room = vec2(ui.available_width(), CONTROL);
+                    ui.allocate_ui_with_layout(room, Layout::right_to_left(Align::Center), |ui| {
                         clicked = Button::secondary(a).show(ui).clicked();
                     });
                 }

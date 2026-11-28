@@ -1,6 +1,5 @@
 [package]
 name = "homeport-mihomo"
-version = "0.2.0"
 edition = "2024"
 publish = false
 description = "Typed mihomo configuration, process supervisor and controller API"

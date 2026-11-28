@@ -1,6 +1,6 @@
 //! Registration: the only API a plugin's `setup` function uses.
 use crate::{
-    Claim, Cx, Hook, Id, Next, Op, Plugin, Rank, Record, Result, Slot, Snapshot, State, list,
+    Claim, Cx, Hook, Id, Live, Next, Op, Plugin, Rank, Record, Result, Slot, Snapshot, State, list,
     mihomo::Fragment,
     op::{BoxFut, Handler, Handlers},
     slot::{Contribution, Contributions, HookFn, HookFns, ViewFn},
@@ -397,13 +397,13 @@ impl<'a> Setup<'a> {
     /// with `cx.live(&S)` (or `snap.live`). Not available to `p.core`.
     pub fn live<T: Send + Sync + 'static>(
         &mut self,
-        s: &'static State<T>,
+        s: &'static Live<T>,
         init: impl Fn() -> T + Send + Sync + 'static,
     ) {
         self.reg.declare(s.name, self.plugin);
         self.reg.live.push((
             s.name,
-            Box::new(move || Arc::new(crate::state::Live::new(init())) as Value),
+            Box::new(move || Arc::new(crate::state::LiveCell::new(init())) as Value),
         ));
     }
     /// Delete child rows whose parent row disappeared, in the same transaction.
@@ -557,6 +557,9 @@ impl<'a> Setup<'a> {
         hook: &'static Hook<I, O>,
         f: impl Fn(&Snapshot, &I) -> O + Send + Sync + 'static,
     ) {
+        if self.plugin.is_some() {
+            self.check_zone(hook.id);
+        }
         if hook.exclusive
             && let Some(other) = self.reg.deciders.insert(hook.id, self.plugin)
             && other != self.plugin

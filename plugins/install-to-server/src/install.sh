@@ -9,11 +9,12 @@
 # attempt is stopped and updated in place, its data folder kept. A failure
 # leaves things as they are, so the next run can finish the job.
 #
-# What the server did not have before is listed in $MANIFEST, so that
-# uninstall.sh removes exactly that: packages, repositories, images, folders.
+# The images and folders the server did not have before are listed in
+# $MANIFEST, so that uninstall.sh removes exactly those. Docker and other
+# packages stay on the server.
 set -eu
 umask 077
-# One sort order for comm.
+# Plain messages from the tools, whatever the server's language.
 export LC_ALL=C
 IPV6_CONF=/etc/sysctl.d/99-homeport-disable-ipv6.conf
 # In the home folder of the login that installed first; any login finds it.
@@ -48,37 +49,9 @@ holder() {
 added() {
   grep -qxF "$*" "$MANIFEST" || echo "$*" >>"$MANIFEST"
 }
-# Installed packages: the user's choices on Alpine (their dependencies go with them).
-packages() {
-  if command -v dpkg-query >/dev/null; then dpkg-query -W -f '${Status} ${Package}\n' | awk '$3 == "installed" { print $4 }'
-  elif command -v apk >/dev/null; then cat /etc/apk/world
-  elif command -v pacman >/dev/null; then pacman -Qq
-  elif command -v rpm >/dev/null; then rpm -qa --qf '%{NAME}\n'
-  fi | sort -u
-}
-# Package sources and their keys, as the Docker install script adds them.
-repositories() {
-  for d in /etc/apt/sources.list.d /etc/apt/keyrings /usr/share/keyrings /etc/yum.repos.d /etc/zypp/repos.d; do
-    if [ -d "$d" ]; then find "$d" -maxdepth 1 -type f; fi
-  done | sort -u
-}
-# What the package steps added since `before`; once per run. A kernel update
-# that happened to land meanwhile is not ours.
-remember() {
-  [ -f "$STAGE/packages" ] || return 0
-  packages | comm -13 "$STAGE/packages" - | grep -Ev '^(linux|kernel)-' | while read -r p; do added package "$p"; done
-  repositories | comm -13 "$STAGE/repositories" - | while read -r f; do added file "$f"; done
-  rm -f "$STAGE/packages"
-}
-before() {
-  packages >"$STAGE/packages"
-  repositories >"$STAGE/repositories"
-}
-
 STARTED=
 failed() {
   code=$?
-  remember || true
   [ "$code" != 0 ] || return 0
   if [ -n "$STARTED" ]; then
     echo 'Last lines of the services:'
@@ -95,16 +68,15 @@ case "$(uname -m)" in
   x86_64 | aarch64 | arm64) ;;
   *) die 'The server must be amd64 or arm64.' ;;
 esac
-. /etc/os-release
+if [ -f /etc/os-release ]; then . /etc/os-release; fi
 echo "${PRETTY_NAME:-Linux} on $(uname -m)"
 mkdir -p "${MANIFEST%/*}"
 touch "$MANIFEST"
-before
 if [ -f "$DEST/compose.yaml" ]; then echo "Found an earlier installation in $DEST: updating it."; fi
 
 # Earlier runs, also in another folder: stopped so their ports are free.
 if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
-  projects=$(docker ps -a --format '{{.Label "com.docker.compose.project"}}' | grep "^$PROJECT" | sort -u || true)
+  projects=$(docker ps -a --format '{{.Label "com.docker.compose.project"}}' | grep -x "$PROJECT" | sort -u || true)
   if [ -n "$projects" ]; then
     step 'Stopping the earlier installation'
     for p in $projects; do
@@ -131,24 +103,21 @@ if ! command -v curl >/dev/null; then
 fi
 if ! command -v docker >/dev/null; then
   step 'Installing Docker'
-  # Uninstalling also removes Docker's data then: nothing but this used it.
-  added docker
-  case "$ID" in
+  case "${ID:-}" in
     alpine) apk add docker docker-cli-compose && rc-update add docker default && service docker start ;;
     arch | manjaro) pacman -Sy --noconfirm docker docker-compose ;;
     opensuse* | sles) zypper --non-interactive install docker docker-compose ;;
     *) curl -fLsS --connect-timeout 20 --max-time 300 https://get.docker.com -o "$STAGE/get-docker.sh" && sh "$STAGE/get-docker.sh" ;;
   esac
 fi
-remember
 if command -v systemctl >/dev/null; then
-  if [ "$(systemctl is-enabled docker 2>/dev/null)" != enabled ]; then added service docker; fi
-  systemctl enable --now docker
+  # A system with systemctl but no systemd (WSL, some containers) explains itself below.
+  systemctl enable --now docker || true
 fi
 docker info >/dev/null || die 'Docker is installed but does not run on the server.'
 if ! docker compose version >/dev/null 2>&1; then
   step 'Installing Docker Compose'
-  case "$ID" in
+  case "${ID:-}" in
     ubuntu | debian | raspbian) apt-get update && { DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-plugin || DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-v2; } ;;
     alpine) apk add docker-cli-compose ;;
     arch | manjaro) pacman -S --noconfirm docker-compose ;;

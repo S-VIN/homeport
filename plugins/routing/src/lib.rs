@@ -62,7 +62,7 @@ pub struct GeoStatus {
     pub updated: Option<String>,
 }
 /// Rule set name → state (refreshed every minute while geo rules exist).
-pub static GEO: State<HashMap<String, GeoStatus>> = State::new("routing.geo");
+pub static GEO: Live<HashMap<String, GeoStatus>> = Live::new("routing.geo");
 
 /// Download every geo rule set again now (job "Update geo data").
 pub struct UpdateGeo;
@@ -386,7 +386,8 @@ fn setup(p: &mut Setup) -> Result<()> {
         PageSpec {
             title: "Routing",
             icon: Icon::ArrowsSplit,
-            order: 30,
+            // Before the optional pages: it is always there.
+            order: 22,
         },
         ui::page,
     );

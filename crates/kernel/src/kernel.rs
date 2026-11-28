@@ -26,7 +26,7 @@ mod migrate;
 mod notices;
 pub use cx::{Cx, Guard, Input, LiveMark};
 use migrate::load_cells;
-pub(crate) use migrate::migrate;
+pub(crate) use migrate::{NEWER, migrate};
 pub use notices::{Notice, NoticeAction};
 
 /// Emitted once after all plugins loaded and the core started.
@@ -51,11 +51,10 @@ pub struct Kernel {
     pub(crate) jobs: Jobs,
     pub(crate) changes: Changes,
     pub(crate) core: Arc<Core>,
-    http: reqwest::Client,
     notices: Mutex<VecDeque<Notice>>,
     next_notice: AtomicU64,
     schedules: Mutex<HashMap<String, Option<Duration>>>,
-    pub(crate) updates: Mutex<crate::updates::CoreUpdates>,
+    pub(crate) update: Mutex<Option<crate::updates::Update>>,
     services: Mutex<HashMap<String, RunningService>>,
     pub(crate) catalog: Vec<&'static Plugin>,
     pub(crate) saved_toggles: Mutex<HashMap<String, bool>>,
@@ -159,6 +158,7 @@ impl Kernel {
         data_dir: &std::path::Path,
         all_plugins: bool,
     ) -> Result<Snapshot> {
+        migrate::check_version(store, catalog)?;
         migrate(store, &[])?;
         let saved: HashMap<String, bool> = store
             .transaction(|tx| tx.all::<PluginRow>())?
@@ -193,6 +193,7 @@ impl Kernel {
         }
         reg.finish();
         migrate(store, &reg.plugins)?;
+        migrate::record_version(store)?;
         store.check::<PluginRow>()?;
         store.check::<OrderRow>()?;
         store.check::<SettingRow>()?;
@@ -238,20 +239,11 @@ impl Kernel {
             jobs: Jobs::with_changes(Handle::current(), changes.clone()),
             core: Arc::new(Core::new(changes.clone(), data_dir.join("core"))),
             changes,
-            http: crate::mihomo::http()
-                .no_proxy()
-                .user_agent("homeport")
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("HTTP client"),
             notices: Mutex::default(),
             next_notice: AtomicU64::new(1),
             schedules: Mutex::default(),
             services: Mutex::default(),
-            updates: Mutex::new(crate::updates::CoreUpdates {
-                installed: homeport_mihomo::installed(&data_dir.join("core")).is_file(),
-                ..Default::default()
-            }),
+            update: Mutex::default(),
             catalog,
             saved_toggles: Mutex::new(saved),
             disabled_reasons,
@@ -269,6 +261,7 @@ impl Kernel {
             k.notify_error("Core did not start", &e.message);
         }
         k.reschedule();
+        k.watch_updates();
         let weak = Arc::downgrade(&k);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -278,7 +271,12 @@ impl Kernel {
                 if k.closed() {
                     return;
                 }
-                k.core.monitor().await;
+                if k.core.monitor().await {
+                    log::info!("Restarting mihomo");
+                    if let Err(e) = k.revive_core().await {
+                        k.notify_error("Core did not start", &e.message);
+                    }
+                }
             }
         });
         let on: Vec<&str> = k.reg.plugins.iter().map(|p| p.name).collect();
@@ -416,6 +414,13 @@ impl Kernel {
         let _w = self.writer.lock().await;
         self.ensure_open()?;
         self.core.start(&self.reg, &self.snapshot()).await
+    }
+
+    /// Start the core again after it crashed (see [`Core::revive`]).
+    async fn revive_core(&self) -> Result<()> {
+        let _w = self.writer.lock().await;
+        self.ensure_open()?;
+        self.core.revive(&self.reg, &self.snapshot()).await
     }
 
     /// Re-run the core apply for the current snapshot under the writer lock.

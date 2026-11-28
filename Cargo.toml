@@ -1,6 +1,6 @@
 [package]
 name = "homeport"
-version = "0.2.0"
+version.workspace = true
 edition = "2024"
 publish = false
 description = "Proxy manager: kernel + plugins, one egui UI for the desktop window and the browser"
@@ -32,6 +32,7 @@ plugin-vless-inbound = { path = "plugins/vless-inbound" }
 plugin-logs = { path = "plugins/logs" }
 plugin-statistics = { path = "plugins/statistics" }
 plugin-dns = { path = "plugins/dns" }
+plugin-second-proxy = { path = "plugins/second-proxy" }
 plugin-install-to-server = { path = "plugins/install-to-server", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -62,6 +63,11 @@ reqwest = { workspace = true }
 members = ["crates/*", "plugins/*"]
 default-members = [".", "crates/*", "plugins/*"]
 resolver = "2"
+
+# The one version of Homeport: release.yml tags the release and the Docker image with it.
+[workspace.package]
+version = "0.1.0"
+repository = "https://github.com/S-VIN/homeport"
 
 [workspace.dependencies]
 egui = { version = "0.37.0", default-features = false, features = ["serde"] }

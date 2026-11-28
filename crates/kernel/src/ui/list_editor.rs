@@ -282,7 +282,7 @@ impl<'s, T: Record> ListEditor<'s, T> {
         let error = ui.data(|d| d.get_temp::<String>(error_id));
         let before = draft.clone();
         let add = kit::add_bar(ui, label, !cx.pending(key), |ui, width| {
-            kit::invalid_scope(ui, error.is_some(), |ui| fields(ui, &mut draft, width))
+            kit::invalid_scope(ui, error.as_deref(), |ui| fields(ui, &mut draft, width))
         });
         // The error is about what was submitted: editing the draft clears it.
         if add || draft != before {
@@ -290,8 +290,6 @@ impl<'s, T: Record> ListEditor<'s, T> {
         }
         if add {
             cx.submit(key, Add::new(self.state, draft.clone()));
-        } else if let Some(e) = error.filter(|_| draft == before) {
-            kit::field_error(ui, &e, None);
         }
         ui.data_mut(|d| d.insert_temp(draft_id, draft));
     }
@@ -528,12 +526,6 @@ impl<'s, T: Record> ListEditor<'s, T> {
                         ui.add_space(8.);
                     }
                 });
-                if let Some(e) = ui.data(|d| d.get_temp::<String>(error_id)) {
-                    ui.horizontal(|ui| {
-                        ui.add_space(self.leading_width());
-                        ui.vertical(|ui| kit::field_error(ui, &e, None));
-                    });
-                }
             });
         });
         if save && !self.save_edits(cx, row, &mut draft) {
@@ -729,14 +721,11 @@ fn edit_field<T>(
     width: f32,
     save: &mut bool,
 ) {
-    let r = kit::input(ui, title, text, placeholder, width)
-        .on_hover_text("Enter or leave the field to save · Esc discards unsaved text");
-    if ui.data(|d| {
-        d.get_temp::<String>(row.list.with(("error", row.id)))
-            .is_some()
-    }) {
-        kit::invalid(ui, &r);
-    }
+    let error = ui.data(|d| d.get_temp::<String>(row.list.with(("error", row.id))));
+    let r = kit::invalid_scope(ui, error.as_deref(), |ui| {
+        kit::input(ui, title, text, placeholder, width)
+    })
+    .on_hover_text("Enter or leave the field to save · Esc discards unsaved text");
     if ui
         .data_mut(|d| d.remove_temp::<bool>(row.list.with(("focus", row.id))))
         .unwrap_or(false)

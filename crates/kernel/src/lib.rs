@@ -48,12 +48,14 @@ pub use homeport_mihomo as mihomo;
 pub use host::{Host, Session};
 pub use id::{Id, hex, now, random_bytes};
 pub use kernel::{Cx, Guard, Input, Kernel, LiveMark, Notice, NoticeAction, Started};
+pub use list::ListSpec;
 pub use log;
 pub use op::{Claim, JobSpec, Next, Op, Rank, Repeat};
 pub use plugin::{Category, Platform, Plugin, categories};
-pub use setup::Setup;
+pub use serde;
+pub use setup::{HandlerSpec, ObserverSpec, ServiceSetup, Setup};
 pub use slot::{Hook, Slot};
-pub use state::{Changed, Record, Snapshot, State, Write};
+pub use state::{Changed, Live, Record, Snapshot, State, Write};
 pub use ui::{Page, PageSpec, Request, UiCx};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -149,9 +151,10 @@ pub mod prelude {
     pub use crate::mihomo::{self, Fragment, Rule as CoreRule, Stage, Target};
     pub use crate::shell::{PANELS, SETTINGS_SECTIONS, STATUS};
     pub use crate::{
-        Category, Changed, Claim, Columns, Cx, Error, Hook, Id, JobSpec, Next, Op, Page, PageSpec,
-        Platform, Plugin, Rank, Record, Request, Result, Set, Setup, Slot, Snapshot, Started,
-        State, Table, UiCx, Update, Write, bail, categories, choices, hex, now, random_bytes,
+        Category, Changed, Claim, Columns, Cx, Error, Hook, Id, JobSpec, Live, Next, Op, Page,
+        PageSpec, Platform, Plugin, Rank, Record, Request, Result, Set, Setup, Slot, Snapshot,
+        Started, State, Table, UiCx, Update, Write, bail, categories, choices, hex, now,
+        random_bytes,
     };
     pub use log::{debug, error, info, warn};
 }

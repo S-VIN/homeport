@@ -10,13 +10,15 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, BufReader},
     net::TcpStream,
-    process::{Child, Command},
+    process::{Child, ChildStderr, Command},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 
@@ -324,8 +326,40 @@ enum Owner {
     Lease(std::net::TcpStream),
 }
 
+/// What a silent core writes to stderr: only why it died (a Go panic, a fatal
+/// error). The first lines are kept: they say why.
+struct Stderr {
+    lines: Arc<Mutex<Vec<String>>>,
+    reader: JoinHandle<()>,
+}
+impl Stderr {
+    const LINES: usize = 100;
+    fn read(stderr: ChildStderr) -> Self {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = lines.clone();
+        let reader = tokio::spawn(async move {
+            let mut stderr = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while stderr
+                .read_until(b'\n', &mut line)
+                .await
+                .is_ok_and(|n| n > 0)
+            {
+                let mut kept = kept.lock().unwrap();
+                if kept.len() < Self::LINES {
+                    kept.push(String::from_utf8_lossy(&line).trim_end().to_owned());
+                }
+                line.clear();
+            }
+        });
+        Self { lines, reader }
+    }
+}
+
 pub struct Mihomo {
     owner: Owner,
+    stderr: Option<Stderr>,
+    started: Instant,
     #[cfg(windows)]
     _job: Option<crate::windows_job::Job>,
     _dir: TempDir,
@@ -347,31 +381,6 @@ pub const BINARY: &str = if cfg!(windows) {
     "mihomo"
 };
 
-/// An updated core installed into the home directory (`<home>/bin/mihomo`).
-pub fn installed(home: &Path) -> PathBuf {
-    home.join("bin").join(BINARY)
-}
-/// The version of the installed update, written next to it (`<home>/bin/mihomo.version`).
-pub fn installed_version_file(home: &Path) -> PathBuf {
-    installed(home).with_extension("version")
-}
-/// The version of the bundled core, e.g. `1.19.32` (from `assets/mihomo/manifest.json`).
-pub fn bundled_version() -> &'static str {
-    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    VERSION.get_or_init(|| {
-        let manifest: Value =
-            serde_json::from_str(include_str!("../../../assets/mihomo/manifest.json"))
-                .unwrap_or_default();
-        manifest["version"].as_str().unwrap_or_default().to_owned()
-    })
-}
-/// The installed update, used only while it is newer than the bundled core
-/// (an app update can bring a newer core than an old download).
-pub fn installed_update(home: &Path) -> Option<PathBuf> {
-    let version = fs::read_to_string(installed_version_file(home)).ok()?;
-    let path = installed(home);
-    (path.is_file() && newer(version.trim(), bundled_version())).then_some(path)
-}
 /// `1.19.34` from `v1.19.34`, `Mihomo Meta v1.19.34 linux …` and similar.
 pub fn version_of(text: &str) -> Option<Vec<u32>> {
     let start = text.find(|c: char| c.is_ascii_digit())?;
@@ -385,12 +394,6 @@ pub fn version_of(text: &str) -> Option<Vec<u32>> {
 }
 pub fn newer(candidate: &str, current: &str) -> bool {
     matches!((version_of(candidate), version_of(current)), (Some(a), Some(b)) if a > b)
-}
-
-/// The core to run: an installed update newer than the bundled core,
-/// otherwise the bundled one.
-pub fn executable(home: &Path) -> PathBuf {
-    installed_update(home).unwrap_or_else(bundled)
 }
 
 /// The core shipped with this build.
@@ -464,35 +467,13 @@ fn controller(
 }
 
 impl Mihomo {
-    /// Start the core. `home` keeps files between runs (rule sets, an updated core);
+    /// Start the bundled core. `home` keeps files between runs (rule sets);
     /// the control socket and generated config live in a private temporary folder.
-    /// A core that cannot start is skipped: an installed update, then the bundled
-    /// core. A broken update is removed so Settings and the next start agree.
     ///
     /// `tun` starts it with administrator rights, which a tunnel needs: the
     /// system asks the user, and the rights end with this process.
     pub async fn start(reserved_ports: &[u16], home: &Path, tun: bool) -> Result<Self> {
-        let mut cores = vec![executable(home), bundled()];
-        cores.dedup();
-        let mut error = String::new();
-        for core in cores {
-            match Self::launch(reserved_ports, home, &core, tun).await {
-                Ok(m) => return Ok(m),
-                Err(e) if tun => return Err(e), // Never repeat a dismissed authorization dialog.
-                Err(e) => error = e,
-            }
-            // Only a core that could not run at all is removed, not a slow start.
-            let broken = error.starts_with("Cannot start mihomo")
-                || error == "Mihomo exited during startup.";
-            if broken && core == installed(home) {
-                let _ = fs::remove_file(installed_version_file(home));
-                let _ = fs::remove_file(&core);
-            }
-            if core != bundled() {
-                log::warn!("{} failed ({error}); trying the next core", core.display());
-            }
-        }
-        Err(error)
+        Self::launch(reserved_ports, home, &bundled(), tun).await
     }
     async fn launch(reserved_ports: &[u16], home: &Path, core: &Path, tun: bool) -> Result<Self> {
         fs::create_dir_all(home).map_err(|e| format!("Cannot create {}: {e}", home.display()))?;
@@ -543,6 +524,7 @@ impl Mihomo {
         ];
         #[cfg(windows)]
         let mut job = None;
+        let mut stderr = None;
         let owner = if tun {
             // The bundled core is named, not located: see `supervisor::run`.
             let beside = crate::supervisor::executable().and_then(|exe| exe.parent());
@@ -574,7 +556,7 @@ impl Mihomo {
             }
             // HOMEPORT_MIHOMO_LOG=debug|info|warning shows the core's log on stderr.
             if config::log_level() == "silent" {
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                cmd.stdout(Stdio::null()).stderr(Stdio::piped());
             } else {
                 cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
             }
@@ -596,9 +578,10 @@ impl Mihomo {
             }
             #[cfg(windows)]
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-            let child = cmd
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("Cannot start mihomo: {e}"))?;
+            stderr = child.stderr.take().map(Stderr::read);
             #[cfg(windows)]
             if !supervised {
                 let pid = child.id().ok_or("Mihomo exited before job assignment")?;
@@ -608,6 +591,8 @@ impl Mihomo {
         };
         let mut core = Self {
             owner,
+            stderr,
+            started: Instant::now(),
             #[cfg(windows)]
             _job: job,
             _dir: dir,
@@ -641,6 +626,23 @@ impl Mihomo {
                 matches!(lease.read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
             }
         }
+    }
+    /// How long the process has run.
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+    /// What the core wrote to stderr before it stopped (empty when nothing or
+    /// not captured). Call after [`alive`](Self::alive) turned false.
+    pub async fn output(&mut self) -> String {
+        let Some(out) = &mut self.stderr else {
+            return String::new();
+        };
+        // The pipe closes with the process; let the reader take the rest
+        // (once: a finished reader must not be polled again).
+        if !out.reader.is_finished() {
+            let _ = timeout(Duration::from_secs(1), &mut out.reader).await;
+        }
+        out.lines.lock().unwrap().join("\n")
     }
     /// Runs with administrator rights (started with `tun`).
     pub fn elevated(&self) -> bool {
@@ -707,7 +709,7 @@ impl Mihomo {
             .ok_or_else(|| "Unknown check lane.".to_string())?;
         let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
             .map_err(|_| "Invalid test listener.".to_string())?
-            .basic_auth("check", &self.check_password);
+            .basic_auth(crate::socks::USER, &self.check_password);
         crate::http()
             .no_proxy()
             .proxy(proxy)
@@ -720,13 +722,20 @@ impl Mihomo {
     pub fn routed_client(&self) -> Result<Client> {
         let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{}", self.routed_port))
             .map_err(|_| "Invalid routed listener.".to_string())?
-            .basic_auth("check", &self.check_password);
+            .basic_auth(crate::socks::USER, &self.check_password);
         crate::http()
             .no_proxy()
             .proxy(proxy)
             .connect_timeout(Duration::from_secs(20))
             .build()
             .map_err(|_| "Cannot create routed client.".to_string())
+    }
+    /// The routed listener, to open raw TCP connections through it.
+    pub fn routed_socks(&self) -> crate::socks::Socks {
+        crate::socks::Socks {
+            port: self.routed_port,
+            password: self.check_password.clone(),
+        }
     }
     pub async fn route_checks(&mut self, lane: usize, target: Option<Target>) -> Result<()> {
         if lane >= self.check_targets.len() {
@@ -912,10 +921,7 @@ async fn handshake(l: &Listener) -> Result<()> {
             return Ok(());
         }
         let method = if l.users.is_empty() { 0 } else { 2 };
-        stream.write_all(&[5, 1, method]).await?;
-        let mut reply = [0; 2];
-        stream.read_exact(&mut reply).await?;
-        if reply != [5, method] {
+        if !crate::socks::greet(&mut stream, method).await? {
             return Err(std::io::Error::other(
                 "SOCKS authentication method mismatch",
             ));
@@ -942,27 +948,6 @@ fn rand() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn an_installed_core_is_used_only_while_newer_than_the_bundled_one() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path();
-        assert!(
-            version_of(bundled_version()).is_some(),
-            "manifest version {:?}",
-            bundled_version()
-        );
-        assert_eq!(executable(home), bundled());
-        fs::create_dir_all(home.join("bin")).unwrap();
-        fs::write(installed(home), b"core").unwrap();
-        // An update from before version files, or an older one, is ignored.
-        assert_eq!(installed_update(home), None);
-        fs::write(installed_version_file(home), "1.0.0").unwrap();
-        assert_eq!(executable(home), bundled());
-        fs::write(installed_version_file(home), "999.0.0\n").unwrap();
-        assert_eq!(installed_update(home), Some(installed(home)));
-        assert_eq!(executable(home), installed(home));
-        assert_eq!(executable(home), installed(home));
-    }
     #[test]
     fn versions_compare_numerically() {
         assert_eq!(

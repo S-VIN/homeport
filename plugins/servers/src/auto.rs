@@ -81,7 +81,7 @@ pub struct Runtime {
 }
 
 pub static AUTO: State<Auto> = State::new("servers.auto");
-pub static RUNTIME: State<Runtime> = State::new("servers.runtime");
+pub static RUNTIME: Live<Runtime> = Live::new("servers.runtime");
 pub static MEMORY: State<Vec<Memory>> = State::new("servers.memory");
 pub static STRIKES: State<Vec<Strike>> = State::new("servers.strikes");
 
@@ -566,28 +566,6 @@ fn ui(p: &mut Setup) {
             let tip = cx.live(&RUNTIME).last_reason.clone().unwrap_or_default();
             cx.status_chip(ui, kit::Lead::Icon(Icon::Auto, pal.accent), "Auto", &tip);
         }
-    });
-    p.fill(&PANELS, "auto", 5, |ui, cx, _| {
-        let auto = cx.get(&AUTO);
-        if !auto.enabled {
-            return;
-        }
-        let pal = kit::colors(ui);
-        // Turned on and off in the Servers toolbar.
-        homeport_kernel::shell::panel_title(ui, "Auto select", |_| {});
-        // Always say what Auto select is doing, also before its first decision.
-        let text = cx.live(&RUNTIME).last_reason.clone().unwrap_or_else(|| {
-            "Keeps the server while it works and switches when a clearly better one appears."
-                .to_owned()
-        });
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(text)
-                    .size(kit::theme::SMALL)
-                    .color(pal.muted),
-            )
-            .wrap(),
-        );
     });
 }
 

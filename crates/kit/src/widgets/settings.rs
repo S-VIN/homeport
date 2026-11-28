@@ -50,25 +50,47 @@ pub fn settings_item(
     };
     // Text and control share one row height and are centered on it.
     let row = control_height.max(text_height);
-    let text = |ui: &mut Ui, width: f32, height: f32, left: Box<dyn FnOnce(&mut Ui) + '_>| -> f32 {
-        ui.allocate_ui_with_layout(vec2(width, height), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(width);
-            ui.add_space(((height - text_height) / 2.).max(0.));
-            ui.spacing_mut().item_spacing.y = 2.;
-            ui.scope(left).response.rect.height()
-        })
-        .inner
+    // The label column, and the room its content leaves on the right.
+    let text = |ui: &mut Ui, width: f32, height: f32, left: Box<dyn FnOnce(&mut Ui) + '_>| {
+        let r =
+            ui.allocate_ui_with_layout(vec2(width, height), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(width);
+                ui.add_space(((height - text_height) / 2.).max(0.));
+                ui.spacing_mut().item_spacing.y = 2.;
+                ui.scope(left).response.rect
+            });
+        let content = r.inner;
+        let column = r.response.rect;
+        let free = Rect::from_min_max(
+            pos2(content.right() + theme::SPACE_M, column.top()),
+            pos2(column.right() - theme::SPACE_S, column.bottom()),
+        );
+        (content.height(), free)
     };
+    // A wrong input in the control says why here (see `kit::invalid_scope`).
+    let slot = id.with("wrong");
     let place_control = |ui: &mut Ui, height: f32| -> egui::Vec2 {
-        ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), height),
-            Layout::left_to_right(Align::Center),
-            |ui| ui.scope(control).response.rect.size(),
-        )
-        .inner
+        ui.data_mut(|d| {
+            d.remove::<String>(slot);
+            d.insert_temp(wrong_slot(), slot);
+        });
+        let size = ui
+            .allocate_ui_with_layout(
+                vec2(ui.available_width(), height),
+                Layout::left_to_right(Align::Center),
+                |ui| ui.scope(control).response.rect.size(),
+            )
+            .inner;
+        ui.data_mut(|d| d.remove::<egui::Id>(wrong_slot()));
+        size
+    };
+    let say = |ui: &mut Ui, free: Rect| {
+        if let Some(text) = ui.data(|d| d.get_temp::<String>(slot)) {
+            wrong_text(ui, free, &text);
+        }
     };
     if narrow {
-        let t = text(ui, ui.available_width(), text_height, Box::new(left));
+        let (t, free) = text(ui, ui.available_width(), text_height, Box::new(left));
         ui.add_space(theme::SPACE_S);
         // Under the label the inputs share the full width; the natural width
         // measured beside the label stays the one that decides the layout.
@@ -76,6 +98,7 @@ pub fn settings_item(
         ui.data_mut(|d| d.insert_temp(stretch_id(), stretch));
         let c = place_control(ui, control_height);
         ui.data_mut(|d| d.remove::<f32>(stretch_id()));
+        say(ui, free);
         remember(ui, (control_width, c.y, t));
         ui.add_space(SETTINGS_PAD);
         return;
@@ -86,17 +109,49 @@ pub fn settings_item(
         |ui| {
             let total = ui.available_width();
             let label_width = (total - control_width - theme::SPACE_L).max(120.);
-            let t = text(ui, label_width, row, Box::new(left));
+            let (t, free) = text(ui, label_width, row, Box::new(left));
             ui.add_space(
                 (total - label_width - control_width - theme::HORIZONTAL_GAP * 2.).max(0.),
             );
             let c = place_control(ui, row);
+            say(ui, free);
             remember(ui, (c.x, c.y, t));
         },
     );
     ui.add_space(SETTINGS_PAD);
 }
 const SETTINGS_PAD: f32 = 7.;
+/// Where an input inside a settings row puts its error.
+pub(crate) fn wrong_slot() -> egui::Id {
+    egui::Id::unique("kit-settings-wrong")
+}
+/// One line of danger text right-aligned in `area`, cut with "…" (all of it
+/// on hover): the row keeps its height.
+fn wrong_text(ui: &mut Ui, area: Rect, text: &str) {
+    if area.width() < 24. {
+        return;
+    }
+    let p = theme::palette(ui);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        FontId::proportional(theme::SMALL),
+        p.danger,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(area.width());
+    let galley = ui.painter().layout_job(job);
+    let at = pos2(
+        area.right() - galley.size().x,
+        area.center().y - galley.size().y / 2.,
+    );
+    let rect = Rect::from_min_size(at, galley.size());
+    ui.painter().galley(at, galley, p.danger);
+    ui.interact(
+        rect,
+        ui.scope_id().with(("kit-wrong-text", text)),
+        Sense::hover(),
+    )
+    .on_hover_text(text);
+}
 fn stretch_id() -> egui::Id {
     egui::Id::unique("kit-settings-stretch")
 }

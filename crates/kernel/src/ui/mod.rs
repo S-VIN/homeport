@@ -178,7 +178,7 @@ impl<'a> UiCx<'a> {
         self.snap.get(s)
     }
     /// The latest value of a live state (see [`Setup::live`](crate::Setup::live)).
-    pub fn live<T: Send + Sync + 'static>(&self, s: &State<T>) -> Arc<T> {
+    pub fn live<T: Send + Sync + 'static>(&self, s: &crate::Live<T>) -> Arc<T> {
         self.snap.live(s)
     }
     pub fn try_get<T: Send + Sync + 'static>(&self, s: &State<T>) -> Option<Arc<T>> {
@@ -212,6 +212,8 @@ impl<'a> UiCx<'a> {
     }
     /// Run an op and remember its outcome under `key` (a widget, a row…).
     /// While it runs the status bar shows "Saving…"; read the outcome with [`Self::outcome`].
+    /// An op with a [`JobSpec`](crate::JobSpec) runs as its job (progress,
+    /// Stop, Tasks); its outcome is success or the error, not the reply.
     pub fn submit<O: Op>(&mut self, key: impl Hash + std::fmt::Debug, op: O) {
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -227,7 +229,31 @@ impl<'a> UiCx<'a> {
         }
         let cx = self.cx();
         let ctx = self.s.ctx.clone();
-        let call = cx.call(op);
+        let call: std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = crate::Result<Box<dyn std::any::Any + Send>>>
+                    + Send,
+            >,
+        > = if op.job().is_some() {
+            let job = cx.spawn(op).map(|run| self.k.jobs.handle(run));
+            Box::pin(async move {
+                let run = match job? {
+                    Some(handle) => handle.wait().await,
+                    None => return Ok(Box::new(()) as Box<dyn std::any::Any + Send>),
+                };
+                match (run.phase, run.error) {
+                    (crate::board::Phase::Succeeded, _) => Ok(Box::new(()) as _),
+                    (crate::board::Phase::Cancelled, _) => Err(crate::Error::cancel("Stopped")),
+                    (_, e) => Err(e.unwrap_or_else(|| crate::Error::msg("The task failed."))),
+                }
+            })
+        } else {
+            let call = cx.call(op);
+            Box::pin(async move {
+                call.await
+                    .map(|r| Box::new(r) as Box<dyn std::any::Any + Send>)
+            })
+        };
         drop(self.k.track(&cx, async move {
             // A crash still ends the request (no endless "Saving…").
             let r = crate::kernel::caught(call).await;
@@ -238,8 +264,7 @@ impl<'a> UiCx<'a> {
                     // Overtaken (a stale result, a newer request): nothing to show.
                     Err(e) if e.cancelled() => drop(t.remove(&id)),
                     r => {
-                        let reply = r.map(|reply| Box::new(reply) as Box<dyn std::any::Any + Send>);
-                        let result = reply.map_err(|e| e.message);
+                        let result = r.map_err(|e| e.message);
                         t.insert(id, (Ticket::Done { result, save }, now));
                     }
                 }
@@ -341,6 +366,21 @@ impl<'a> UiCx<'a> {
     /// The active job that `op` would join, if any.
     pub fn job_for<O: Op>(&self, op: &O) -> Option<Run> {
         self.cx().running(op)
+    }
+    /// The active job of this plugin's op whose [`JobSpec`](crate::JobSpec)
+    /// key is `key` (`JobSpec::keyed(format!("install-{id}"), …)`), without
+    /// building the op.
+    pub fn job(&self, key: &str) -> Option<Run> {
+        let key = format!("{}/{key}", self.plugin_id());
+        (self.k.jobs.board().runs.into_iter()).find(|r| r.key == key && r.phase.active())
+    }
+    /// This plugin's id.
+    pub fn plugin_id(&self) -> &'static str {
+        self.cx().plugin_id()
+    }
+    /// This plugin's own folder, as [`Setup::data_dir`](crate::Setup::data_dir).
+    pub fn data_dir(&self) -> std::path::PathBuf {
+        self.cx().data_dir()
     }
     pub fn cancel(&mut self, run: RunId) {
         let _ = self.k.jobs.cancel(run);

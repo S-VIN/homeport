@@ -27,6 +27,27 @@ impl<T> State<T> {
     }
 }
 
+/// A typed key into live state: readings that change often and are never
+/// saved (see [`Setup::live`](crate::Setup::live)). Read with `live`, never `get`;
+/// only the owning plugin may change it.
+///
+/// ```ignore
+/// pub static LOADING: Live<Vec<Id>> = Live::new("subscriptions.loading");
+/// ```
+pub struct Live<T: 'static> {
+    pub name: &'static str,
+    _t: PhantomData<fn() -> T>,
+}
+impl<T> Live<T> {
+    /// The name must start with the owning plugin id and a dot.
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            _t: PhantomData,
+        }
+    }
+}
+
 /// A persisted row with a stable [`Id`]: derive [`Table`](crate::Table) plus `Clone, PartialEq`.
 pub trait Record: Table<Key = Id> + Clone + PartialEq + Send + Sync + 'static {
     fn id(&self) -> Id {
@@ -43,8 +64,8 @@ pub(crate) struct Cell {
 }
 
 /// A live state's cell: one per kernel, shared by every snapshot, replaced in place.
-pub(crate) struct Live<T>(pub(crate) std::sync::RwLock<Arc<T>>);
-impl<T> Live<T> {
+pub(crate) struct LiveCell<T>(pub(crate) std::sync::RwLock<Arc<T>>);
+impl<T> LiveCell<T> {
     pub(crate) fn new(value: T) -> Self {
         Self(std::sync::RwLock::new(Arc::new(value)))
     }
@@ -70,25 +91,22 @@ impl Snapshot {
     /// Read a state cell of an optional plugin.
     pub fn try_get<T: Send + Sync + 'static>(&self, s: &State<T>) -> Option<Arc<T>> {
         self.cells.get(s.name).map(|c| {
-            c.value.clone().downcast::<T>().unwrap_or_else(|_| {
-                panic!(
-                    "state {} read with the wrong type (a live state is read with `live`)",
-                    s.name
-                )
-            })
+            c.value
+                .clone()
+                .downcast::<T>()
+                .unwrap_or_else(|_| panic!("state {} read with the wrong type", s.name))
         })
     }
     /// The latest value of a live state (see [`Setup::live`](crate::Setup::live)).
-    pub fn live<T: Send + Sync + 'static>(&self, s: &State<T>) -> Arc<T> {
+    pub fn live<T: Send + Sync + 'static>(&self, s: &Live<T>) -> Arc<T> {
         self.live_cell(s).0.read().unwrap().clone()
     }
-    pub(crate) fn live_cell<T: Send + Sync + 'static>(&self, s: &State<T>) -> Arc<Live<T>> {
-        self.get(&State::<Live<T>>::new(s.name))
+    pub(crate) fn live_cell<T: Send + Sync + 'static>(&self, s: &Live<T>) -> Arc<LiveCell<T>> {
+        self.get(&State::<LiveCell<T>>::new(s.name))
     }
     pub fn rev(&self) -> u64 {
         self.rev
     }
-    /// Ask every plugin that answers a [`Hook`](crate::Hook).
     /// The first answer of a hook that plugins may leave unanswered (`None`).
     pub fn first<I: ?Sized + 'static, T: 'static>(
         &self,
@@ -97,6 +115,7 @@ impl Snapshot {
     ) -> Option<T> {
         self.reg.hook_fns(hook).iter().find_map(|f| f(self, input))
     }
+    /// Ask every plugin that answers a [`Hook`](crate::Hook).
     pub fn hooks<I: ?Sized + 'static, O: 'static>(
         &self,
         hook: &crate::Hook<I, O>,
@@ -217,7 +236,7 @@ pub(crate) struct SettingRow {
     pub id: String,
     pub json: String,
 }
-/// A plugin migration that ran: `plugin|version`.
+/// A migration script that ran: `<plugin>/<file>`.
 #[derive(crate::Table, Serialize, Deserialize, Clone, PartialEq)]
 #[table(name = "kernel_migrations")]
 pub(crate) struct MigrationRow {

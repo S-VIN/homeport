@@ -67,8 +67,13 @@ impl Host {
         // Plugins may create files in their data folders while they register:
         // keep the real ones untouched.
         let scratch = tempfile::tempdir().map_err(io)?;
-        Kernel::load_configuration(&self.catalog, &candidate, scratch.path(), true)
-            .map_err(|_| Error::msg("This configuration is damaged or incompatible with this version of Homeport. Your settings have not changed."))?;
+        Kernel::load_configuration(&self.catalog, &candidate, scratch.path(), true).map_err(|e| {
+            let why = match e.code.as_str() {
+                crate::kernel::NEWER => e.message,
+                _ => "This configuration is damaged or incompatible with this version of Homeport.".into(),
+            };
+            Error::msg(format!("{why} Your settings have not changed."))
+        })?;
         let active = Kernel::load_configuration(&self.catalog, &candidate, scratch.path(), false)?;
         crate::core::compose(&active.reg, &active)?;
         Ok(Arc::new(Import {

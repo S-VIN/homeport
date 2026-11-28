@@ -1,6 +1,7 @@
 [package]
 name = "homeport-kernel"
-version = "0.2.0"
+version.workspace = true
+repository.workspace = true
 edition = "2024"
 publish = false
 description = "homeport kernel: plugins, state, ops, events, UI zones and the mihomo core"
@@ -21,14 +22,7 @@ getrandom = "0.4"
 same-file = "1.0.6"
 tempfile = { workspace = true }
 reqwest = { workspace = true }
-sha2 = "0.11.1"
 log = "0.4.35"
-
-[target.'cfg(not(windows))'.dependencies]
-flate2 = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

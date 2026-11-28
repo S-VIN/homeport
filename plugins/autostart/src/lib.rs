@@ -15,7 +15,7 @@ pub static PLUGIN: Plugin = Plugin {
 };
 
 /// Whether homeport starts at login, as the system has it (re-read after every change).
-pub static ENABLED: State<bool> = State::new("autostart.enabled");
+pub static ENABLED: Live<bool> = Live::new("autostart.enabled");
 /// What the user chose. A login entry that disappeared (an app reinstall, a
 /// cleanup tool) is created again at the next start.
 static WANTED: State<bool> = State::new("autostart.wanted");

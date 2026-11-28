@@ -10,9 +10,10 @@
 //! than sent past the exit.
 //!
 //! Cloudflare WARP can be the exit, or the backup exit when the exit server
-//! does not answer (order: exit → WARP → blocked). The entry can also be "this
-//! machine": on a node that serves clients, the exit is then dialed directly,
-//! so client traffic never leaves from the node's own address.
+//! does not answer (order: exit → WARP → blocked). A node that serves
+//! clients (presets/server.sql) has no servers: there the exit is dialed
+//! directly from the machine (`Settings::direct`), so client traffic never
+//! leaves from the node's own address.
 use homeport_kernel::{mihomo, prelude::*};
 use plugin_servers as servers;
 use plugin_subscriptions as subscriptions;
@@ -21,7 +22,7 @@ use std::time::Duration;
 pub static PLUGIN: Plugin = Plugin {
     id: "chain-exit",
     name: "Chain exit",
-    description: "Send proxied traffic through the current server, then one stable exit server.",
+    description: "Send proxied traffic through the selected server, then one stable exit server.",
     requires: &[&plugin_servers::PLUGIN, &plugin_subscriptions::PLUGIN],
     migrations: homeport_kernel::migrations!(),
     setup,
@@ -72,31 +73,18 @@ pub static EXITS: State<Vec<Exit>> = State::new("chain-exit.list");
 /// The exit in use; `None` = off (one hop, as without this plugin).
 pub static ACTIVE: State<Option<Id>> = State::new("chain-exit.active");
 /// Last end-to-end probe through both hops: `(result, unix time)`.
-pub static LAST_CHECK: State<Option<(std::result::Result<u32, String>, u64)>> =
-    State::new("chain-exit.last-check");
+pub static LAST_CHECK: Live<Option<(std::result::Result<u32, String>, u64)>> =
+    Live::new("chain-exit.last-check");
 
-choices!(pub enum Entry {
-    Selected => "Current server",
-    Direct => "Directly",
-});
-choices!(pub enum WarpUse {
-    Off => "Off",
-    Backup => "If exit fails",
-    Only => "Always",
-});
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
-    /// What the exit is dialed through.
-    pub entry: Entry,
-    pub warp: WarpUse,
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            entry: Entry::Selected,
-            warp: WarpUse::Off,
-        }
-    }
+    /// WARP is the exit in use (instead of an exit server).
+    pub warp_exit: bool,
+    /// WARP carries the traffic while the exit server does not answer.
+    pub warp_backup: bool,
+    /// The exit is dialed from this machine, not through the selected server:
+    /// a node without servers. Only a preset sets it.
+    pub direct: bool,
 }
 pub static SETTINGS: State<Settings> = State::new("chain-exit.settings");
 /// The registered WARP device, if set up.
@@ -143,17 +131,17 @@ impl Plan {
 }
 pub fn plan(snap: &Snapshot) -> Option<Plan> {
     let warp = snap.get(&WARP_ACCOUNT).is_some();
-    let use_warp = snap.get(&SETTINGS).warp;
-    match (active(snap), warp, use_warp) {
-        (_, true, WarpUse::Only) => Some(Plan::Warp),
-        (Some(e), true, WarpUse::Backup) => Some(Plan::ExitThenWarp(e)),
-        (Some(e), _, _) => Some(Plan::Exit(e)),
-        (None, true, WarpUse::Backup) => Some(Plan::Warp),
-        _ => None,
+    let settings = snap.get(&SETTINGS);
+    match active(snap) {
+        _ if warp && settings.warp_exit => Some(Plan::Warp),
+        Some(e) if warp && settings.warp_backup => Some(Plan::ExitThenWarp(e)),
+        Some(e) => Some(Plan::Exit(e)),
+        None => None,
     }
 }
+/// The exit is dialed through the selected server, except on a node.
 fn through_entry(snap: &Snapshot) -> bool {
-    snap.get(&SETTINGS).entry == Entry::Selected
+    !snap.get(&SETTINGS).direct
 }
 /// While traffic goes server → exit, servers are tested the same way: each
 /// through the exit (`via-<server>`), so a rating says how the chain works.
@@ -168,6 +156,12 @@ fn via(id: Id) -> String {
 /// Use an exit server, or turn the second hop off with `None`.
 pub struct Use(pub Option<Id>);
 impl Op for Use {
+    type Reply = ();
+    const SAVES: bool = true;
+}
+/// Use WARP as the exit.
+pub struct UseWarp;
+impl Op for UseWarp {
     type Reply = ();
     const SAVES: bool = true;
 }
@@ -223,6 +217,7 @@ fn setup(p: &mut Setup) -> Result<()> {
     p.on(first_in_use);
     p.on(removed_in_use);
     p.handle(use_exit);
+    p.handle(use_warp);
     p.handle(check_exit);
     p.every(
         "check",
@@ -258,7 +253,7 @@ fn validate(e: &mut Exit, others: &[Exit]) -> Result<()> {
 
 /// The first exit added is the one in use.
 async fn first_in_use(cx: Cx, e: Added<Exit>) -> Result<()> {
-    if cx.get(&ACTIVE).is_none() {
+    if cx.get(&ACTIVE).is_none() && !cx.get(&SETTINGS).warp_exit {
         cx.call(Use(Some(e.item.id))).await?;
     }
     Ok(())
@@ -274,14 +269,12 @@ async fn set_up_warp(cx: Cx, _: SetUpWarp) -> Result<()> {
     let account = warp::register(&cx).await?;
     cx.write(move |w| {
         w.set(&WARP_ACCOUNT, Some(account));
-        if w.get(&SETTINGS).warp == WarpUse::Off {
-            let warp = if active(w.base()).is_some() {
-                WarpUse::Backup
-            } else {
-                WarpUse::Only
-            };
-            w.update(&SETTINGS, |s| s.warp = warp);
-        }
+        // A backup for the exit in use, else the exit itself.
+        let backup = active(w.base()).is_some();
+        w.update(&SETTINGS, |s| match backup {
+            true => s.warp_backup = true,
+            false => s.warp_exit = true,
+        });
         Ok(())
     })
     .await?;
@@ -295,7 +288,7 @@ async fn set_up_warp(cx: Cx, _: SetUpWarp) -> Result<()> {
 async fn remove_warp(cx: Cx, _: RemoveWarp) -> Result<()> {
     cx.write(|w| {
         w.set(&WARP_ACCOUNT, None);
-        w.update(&SETTINGS, |s| s.warp = WarpUse::Off);
+        w.update(&SETTINGS, |s| (s.warp_exit, s.warp_backup) = (false, false));
         Ok(())
     })
     .await?;
@@ -310,6 +303,7 @@ async fn use_exit(cx: Cx, Use(id): Use) -> Result<()> {
             bail!("This exit server no longer exists.");
         }
         w.set(&ACTIVE, id);
+        w.update(&SETTINGS, |s| s.warp_exit = false);
         Ok(())
     })
     .await?;
@@ -322,6 +316,21 @@ async fn use_exit(cx: Cx, Use(id): Use) -> Result<()> {
     if id.is_some() {
         cx.spawn(CheckExit)?;
     }
+    Ok(())
+}
+
+async fn use_warp(cx: Cx, _: UseWarp) -> Result<()> {
+    cx.write(|w| {
+        if w.get(&WARP_ACCOUNT).is_none() {
+            bail!("Set up WARP first.");
+        }
+        w.update(&SETTINGS, |s| s.warp_exit = true);
+        Ok(())
+    })
+    .await?;
+    info!("WARP is the exit");
+    cx.set_live(&LAST_CHECK, None);
+    cx.spawn(CheckExit)?;
     Ok(())
 }
 

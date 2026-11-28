@@ -66,6 +66,12 @@ pub enum Icon {
     Terminal,
     ChartBar,
     Broom,
+    /// Start again (a service, a machine).
+    Restart,
+    /// Bring a file in.
+    Import,
+    /// Save a file out.
+    Export,
 }
 
 impl Icon {
@@ -121,6 +127,9 @@ impl Icon {
             Icon::Terminal => ('\u{E47E}', false),
             Icon::ChartBar => ('\u{E150}', false),
             Icon::Broom => ('\u{EC54}', false),
+            Icon::Restart => ('\u{E3DA}', false),
+            Icon::Import => ('\u{E20C}', false),
+            Icon::Export => ('\u{E4C0}', false),
         })
     }
 }

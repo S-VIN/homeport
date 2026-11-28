@@ -127,10 +127,11 @@ async fn warp_is_set_up_and_carries_traffic_as_the_exit() {
             .await
             .unwrap();
     } else {
+        // No entry: as on a node, the exit is dialed from this machine.
         k.cx_for("chain-exit")
             .call(homeport_kernel::Update {
                 state: &exit::SETTINGS,
-                change: Box::new(|s| s.entry = exit::Entry::Direct),
+                change: Box::new(|s| s.direct = true),
             })
             .await
             .unwrap();
@@ -334,7 +335,8 @@ async fn connecting_a_server_that_cannot_be_reached_explains_why_and_saves_nothi
     drop(closed);
     let error = cx.call(Connect(access)).await.unwrap_err();
     assert!(
-        error.message.contains("does not answer over SSH"),
+        error.message.contains("refuses connections on port")
+            && error.message.contains("Through the proxy it fails too"),
         "{error}"
     );
     let activity = k.snapshot().live(&ACTIVITY);
@@ -343,6 +345,61 @@ async fn connecting_a_server_that_cannot_be_reached_explains_why_and_saves_nothi
         (None, &Status::Failed(error.message))
     );
     assert!(k.snapshot().get(&SERVERS).is_empty());
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_port_reaches_each_server_through_the_proxy() {
+    use plugin_install_to_server::{FORWARDS, SERVERS, Server};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let host = start(dir.path()).await;
+    let k = host.kernel();
+    let ssh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_port = ssh.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = ssh.accept().await.unwrap();
+        s.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+    });
+    let record = Server {
+        id: Id::random(),
+        name: String::new(),
+        host: "127.0.0.1".into(),
+        ssh_port,
+        ssh_login: "root".into(),
+        system: String::new(),
+        sudo_password: false,
+        panel: String::new(),
+        login: String::new(),
+        password: String::new(),
+        directory: String::new(),
+        ready: false,
+    };
+    // The proxy's rules send the server's address directly; no servers needed.
+    k.cx_for("routing")
+        .call(Add::new(
+            &plugin_routing::RULES,
+            Rule {
+                id: Id::random(),
+                pattern: "127.0.0.1/32".into(),
+                action: Route::Direct,
+            },
+        ))
+        .await
+        .unwrap();
+    let cx = k.cx_for("install-to-server");
+    cx.call(Add::new(&SERVERS, record.clone())).await.unwrap();
+    until(&k, "the forward", 10, |k| {
+        k.snapshot().live(&FORWARDS).contains_key(&record.id)
+    })
+    .await;
+    let local = k.snapshot().live(&FORWARDS)[&record.id];
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", local))
+        .await
+        .unwrap();
+    let mut banner = [0; 12];
+    stream.read_exact(&mut banner).await.unwrap();
+    assert_eq!(&banner, b"SSH-2.0-test");
     host.shutdown().await;
 }
 
@@ -358,6 +415,7 @@ async fn actions_on_an_unreachable_server_keep_its_card() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let record = Server {
         id: Id::random(),
+        name: String::new(),
         host: "127.0.0.1".into(),
         ssh_port: closed.local_addr().unwrap().port(),
         ssh_login: "root".into(),
@@ -399,7 +457,7 @@ async fn actions_on_an_unreachable_server_keep_its_card() {
     for error in errors {
         let error = error.unwrap_err();
         assert!(
-            error.message.contains("does not answer over SSH"),
+            error.message.contains("refuses connections on port"),
             "{error}"
         );
         let activity = k.snapshot().live(&ACTIVITY);

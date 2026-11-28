@@ -5,14 +5,15 @@
 pub mod config;
 mod elevation;
 pub mod process;
+mod socks;
 pub mod supervisor;
 pub use config::*;
 pub use ipnet;
 pub use process::{
     ApplyReport, BINARY, CHECK_LANES, Connection, Connections, Controller, Delay, LogLevel,
-    LogLine, LogStream, Metadata, Mihomo, RuleSetStatus, bundled, bundled_version, executable,
-    installed, installed_update, installed_version_file, local_address, newer, version_of,
+    LogLine, LogStream, Metadata, Mihomo, RuleSetStatus, bundled, local_address, newer, version_of,
 };
+pub use socks::{Socks, USER as SOCKS_USER};
 
 #[cfg(windows)]
 mod windows_job;

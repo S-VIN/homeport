@@ -244,7 +244,16 @@ impl Host {
             if let Some(k) = failed {
                 k.shutdown().await;
             }
-            self.store.restore_from(&rollback)?;
+            if let Err(restore) = self.store.restore_from(&rollback) {
+                // No kernel and no way back: say so instead of "Restarting…" forever.
+                let why = format!(
+                    "{} Previous settings could not be restored: {}",
+                    e.message, restore.message
+                );
+                *self.failure.lock().unwrap() = Some(why.clone());
+                self.repaint();
+                return Err(Error::msg(why));
+            }
             self.relaunch().await;
             return Err(Error::msg(format!(
                 "{} Previous settings were restored.",

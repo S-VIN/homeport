@@ -177,7 +177,8 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let result = loop {
         match core.0.try_wait() {
             Ok(None) => {}
-            Ok(Some(status)) if status.success() => break Ok(()),
+            // Only the owner stops the core: any exit of its own is reported
+            // (on stderr, which the application keeps), a clean one too.
             Ok(Some(status)) => break Err(io::Error::other(format!("Core exited: {status}"))),
             Err(e) => break Err(e),
         }

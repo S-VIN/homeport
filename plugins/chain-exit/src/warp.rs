@@ -30,20 +30,24 @@ pub async fn register(cx: &Cx) -> Result<Account> {
         "key": STANDARD.encode(public.as_bytes()), "install_id": "", "fcm_token": "",
         "tos": "2026-01-01T00:00:00.000Z", "model": "PC", "type": "Android", "locale": "en_US",
     });
-    let post = |client: reqwest::Client| {
-        client
+    let body = &body;
+    let post = |client: reqwest::Client| async move {
+        let response = client
             .post(REGISTER)
             .header("User-Agent", "okhttp/3.12.1")
             .header("CF-Client-Version", "a-6.10-2158")
             .timeout(Duration::from_secs(20))
-            .json(&body)
+            .json(body)
             .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| Error::msg(format!("Cannot reach Cloudflare: {e}")))?;
+        response
+            .json::<Value>()
+            .await
+            .map_err(|e| Error::msg(format!("Unexpected answer from Cloudflare: {e}")))
     };
-    let response = cx.core().direct_or_routed("Cloudflare", post).await?;
-    let v: Value = response
-        .json()
-        .await
-        .map_err(|e| Error::msg(format!("Unexpected answer from Cloudflare: {e}")))?;
+    let v = cx.core().direct_or_routed(post).await?;
     let c = &v["config"];
     let text = |v: &Value| {
         v.as_str()

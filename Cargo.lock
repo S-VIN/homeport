@@ -1041,15 +1041,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
-name = "constant_time_eq"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eb6feb175df65d0a3ccd3e73484e940d0ac664e8034f0519fd49a93db3071d9"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2368,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "homeport"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2389,6 +2380,7 @@ dependencies = [
  "plugin-logs",
  "plugin-name-filters",
  "plugin-routing",
+ "plugin-second-proxy",
  "plugin-servers",
  "plugin-statistics",
  "plugin-subscriptions",
@@ -2409,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "homeport-derive"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -2417,10 +2409,9 @@ dependencies = [
 
 [[package]]
 name = "homeport-kernel"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "egui",
- "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "homeport-derive",
@@ -2432,17 +2423,15 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
  "tokio-util",
  "uuid",
- "zip",
 ]
 
 [[package]]
 name = "homeport-kit"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "egui",
  "epaint",
@@ -2451,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "homeport-mihomo"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "ipnet",
  "libc",
@@ -2468,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "homeport-remote"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "axum",
  "eframe",
@@ -4025,7 +4014,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-autostart"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "homeport-kernel",
  "winreg",
@@ -4034,7 +4023,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-chain-exit"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "homeport-kernel",
@@ -4048,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-dns"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "homeport-kernel",
  "serde",
@@ -4057,7 +4046,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-install-to-server"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "homeport-kernel",
  "russh",
@@ -4068,7 +4057,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-local-proxy"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "homeport-kernel",
  "reqwest",
@@ -4081,7 +4070,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-logs"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "homeport-kernel",
  "reqwest",
@@ -4090,7 +4079,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-name-filters"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "homeport-kernel",
  "plugin-servers",
@@ -4099,7 +4088,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-routing"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "homeport-kernel",
  "plugin-servers",
@@ -4108,8 +4097,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-second-proxy"
+version = "0.0.0"
+dependencies = [
+ "homeport-kernel",
+ "plugin-routing",
+ "plugin-servers",
+ "plugin-subscriptions",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "plugin-servers"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "homeport-kernel",
@@ -4124,7 +4125,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-statistics"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "chrono",
  "egui_plot",
@@ -4137,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-subscriptions"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4153,7 +4154,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-url-tests"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "homeport-kernel",
  "plugin-servers",
@@ -4164,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-vless-inbound"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5898,12 +5899,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "typed-path"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7087,20 +7082,6 @@ name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
-dependencies = [
- "zeroize_derive",
-]
-
-[[package]]
-name = "zeroize_derive"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "zerotrie"
@@ -7136,26 +7117,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zip"
-version = "9.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3476fd497ac8af5b1ec7b51acab7bef380f7e8dd8e0487595bafd839417a302"
-dependencies = [
- "constant_time_eq",
- "crc32fast",
- "flate2",
- "getrandom 0.4.3",
- "indexmap",
- "libc",
- "memchr",
- "nix",
- "typed-path",
- "windows-sys 0.61.2",
- "zeroize",
- "zopfli",
-]
-
-[[package]]
 name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7166,18 +7127,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zune-core"

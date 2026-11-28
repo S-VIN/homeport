@@ -85,7 +85,7 @@ pub struct Client {
 pub static CONFIG: State<Settings> = State::new("vless-inbound.settings");
 pub static KEYS: State<Keys> = State::new("vless-inbound.keys");
 pub static CLIENTS: State<Vec<Client>> = State::new("vless-inbound.clients");
-pub static CERTIFICATE: State<site::Certificate> = State::new("vless-inbound.certificate");
+pub static CERTIFICATE: Live<site::Certificate> = Live::new("vless-inbound.certificate");
 
 /// Turn the server on or off. Turning it on needs a domain and at least one client.
 pub struct SetEnabled(pub bool);

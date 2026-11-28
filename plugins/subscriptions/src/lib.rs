@@ -128,7 +128,7 @@ impl Default for Settings {
     }
 }
 
-pub static DEVICE_ID: State<String> = State::new("subscriptions.device-id");
+pub static DEVICE_ID: Live<String> = Live::new("subscriptions.device-id");
 
 pub static SOURCES: State<Vec<Source>> = State::new("subscriptions.sources");
 pub static SETTINGS: State<Settings> = State::new("subscriptions.settings");
@@ -247,7 +247,7 @@ pub static SECTIONS: Slot<()> = Slot::new("subscriptions.sections");
 pub const MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// Sources being downloaded right now (rows show a spinner).
-pub static LOADING: State<Vec<Id>> = State::new("subscriptions.loading");
+pub static LOADING: Live<Vec<Id>> = Live::new("subscriptions.loading");
 
 fn validate(snap: &Snapshot, s: &mut Source, others: &[Source]) -> Result<()> {
     let raw = s.url.trim();
@@ -303,10 +303,9 @@ pub async fn http_get(client: &reqwest::Client, url: &str, device_id: &str) -> R
         // Providers pick the document format by client; this one gets plain share links.
         .header(
             reqwest::header::USER_AGENT,
-            concat!(
-                "homeport/",
-                env!("CARGO_PKG_VERSION"),
-                " (v2rayN compatible)"
+            format!(
+                "homeport/{} (v2rayN compatible)",
+                homeport_kernel::updates::VERSION
             ),
         )
         .timeout(std::time::Duration::from_secs(30))
@@ -371,8 +370,8 @@ pub async fn http_get(client: &reqwest::Client, url: &str, device_id: &str) -> R
     Ok(Document { body, info })
 }
 
-/// A direct link is its own document. A provider unreachable directly is
-/// retried the way user traffic goes: through the selected server.
+/// A direct link is its own document. A provider is fetched directly, then
+/// through the active connection.
 async fn fetch(cx: Cx, f: Fetch) -> Result<Document> {
     if !f.url.starts_with("http://") && !f.url.starts_with("https://") {
         return Ok(Document {
@@ -380,18 +379,10 @@ async fn fetch(cx: Cx, f: Fetch) -> Result<Document> {
             info: Info::default(),
         });
     }
-    let direct = fetch_http(&cx, cx.http(), &f.url).await;
-    let Err(e) = &direct else { return direct };
-    if e.cancelled()
-        || matches!(e.code.as_str(), "device-limit" | "device-id")
-        || cx.get(&servers::SELECTED).is_none()
-    {
-        return direct;
-    }
-    let Ok(routed) = cx.core().routed_http().await else {
-        return direct;
-    };
-    fetch_http(&cx, &routed, &f.url).await
+    let (cx, url) = (&cx, f.url.as_str());
+    cx.core()
+        .direct_or_routed(|c| async move { fetch_http(cx, &c, url).await })
+        .await
 }
 
 /// Use the same identity for direct requests and retries through the selected proxy.

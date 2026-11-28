@@ -1,0 +1,12 @@
+[package]
+name = "plugin-second-proxy"
+edition = "2024"
+publish = false
+
+[dependencies]
+homeport-kernel = { path = "../../crates/kernel" }
+plugin-servers = { path = "../servers" }
+plugin-subscriptions = { path = "../subscriptions" }
+plugin-routing = { path = "../routing" }
+serde = { workspace = true }
+tokio = { workspace = true }

@@ -53,7 +53,12 @@ fn connection_card(ui: &mut egui::Ui, cx: &mut UiCx, _: &()) {
     let Some(s) = selected(&snap) else {
         // The status bar already says "Not connected".
         homeport_kernel::shell::panel_title_page(ui, cx, "Connection", &PLUGIN);
-        match crate::auto::idle(&snap) {
+        // With no servers at all, the same words as the Servers page.
+        let idle = match snap.get(&SERVERS).is_empty() {
+            true => Some("No servers yet · Add a subscription to get servers.".to_owned()),
+            false => crate::auto::idle(&snap),
+        };
+        match idle {
             Some(status) => drop(kit::tone_text(ui, status, Tone::Neutral)),
             None => {
                 let text = "Proxied traffic is blocked until you connect a server.";

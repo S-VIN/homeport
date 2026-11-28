@@ -1,24 +1,17 @@
-//! The work on a server over SSH. Connecting signs in with the password and
-//! lets homeport's own key in (`authorized_keys`); every later action signs in
-//! with that key. Installing uploads the Compose stack, runs `install.sh` as
-//! root and writes the panel file; the image's server preset
-//! (presets/server.sql) configures the new homeport. Cleaning up runs
-//! `uninstall.sh` the same way and takes the key out again.
-use crate::{ACTIVITY, Health, LOG, RELEASES, Release, SERVERS, Server, Status};
+//! The work on a server over SSH ([`crate::ssh`]). Connecting signs in with
+//! the password (or the user's key from `~/.ssh`) and lets homeport's own key
+//! in (`authorized_keys`); every later action signs in with that key.
+//! Installing uploads the Compose stack, runs `install.sh` as root and writes
+//! the panel file; the image's server preset (presets/server.sql) configures
+//! the new homeport. Cleaning up runs `uninstall.sh` the same way and takes
+//! the key out again.
+use crate::{
+    ACTIVITY, Health, LOG, Load, Release, SERVERS, SUDO, Server, Status,
+    registry::published,
+    ssh::{Auth, KEY_REFUSED, Output, Ssh, Sudo, err, key, public_line, quote, user_keys},
+};
 use homeport_kernel::prelude::*;
-use russh::keys::{
-    PrivateKey, PrivateKeyWithHashAlg,
-    ssh_key::{
-        LineEnding,
-        private::{Ed25519Keypair, KeypairData},
-    },
-};
-use std::{
-    net::IpAddr,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::IpAddr, time::Duration};
 
 /// The panel's address and sign-in, in the home folder of the SSH login.
 /// Any homeport that connects to the server reads it.
@@ -30,7 +23,8 @@ pub struct Access {
     pub host: String,
     pub ssh_port: u16,
     pub login: String,
-    /// Empty: sign in with homeport's key (a server connected before).
+    /// Empty: sign in with homeport's key (a server connected before) or
+    /// the user's own key from `~/.ssh`.
     pub password: String,
 }
 impl Default for Access {
@@ -93,11 +87,20 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    /// What an installed server already uses, to update it as it is.
-    pub fn of(server: &Server) -> Self {
+    /// What an installed server already uses, to update it as it is
+    /// (`release`: what the last check read from the installation).
+    pub fn of(server: &Server, release: Option<&Release>) -> Self {
         let mut settings = Self::default();
-        if !server.installed() {
+        // A failed or unfinished installation's choices are not repeated.
+        if !server.installed() || !server.ready {
             return settings;
+        }
+        if let Some(release) = release {
+            if !release.image.is_empty() {
+                settings.image = release.image.clone();
+            }
+            settings.email = release.email.clone();
+            settings.disable_ipv6 = release.ipv6_off;
         }
         let address = server.panel.trim_start_matches("https://");
         let (name, port) = address.rsplit_once(':').unwrap_or((address, "443"));
@@ -180,7 +183,7 @@ impl Panel {
     }
 }
 
-fn valid_domain(d: &str) -> bool {
+pub(crate) fn valid_domain(d: &str) -> bool {
     d.len() <= 253
         && d.parse::<IpAddr>().is_err()
         && d.contains('.')
@@ -193,311 +196,11 @@ fn valid_domain(d: &str) -> bool {
         })
 }
 
-fn err(e: impl std::fmt::Display) -> Error {
-    Error::msg(e.to_string())
-}
-/// One shell argument.
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Where homeport's own SSH key is kept: in the plugin's data folder.
-pub fn key_file(data_dir: &Path) -> PathBuf {
-    data_dir.join("id_ed25519")
-}
-/// Homeport's own SSH key, made at the first connection.
-fn key(cx: &Cx) -> Result<PrivateKey> {
-    let path = key_file(&cx.data_dir());
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        return PrivateKey::from_openssh(text).map_err(err);
-    }
-    let pair = Ed25519Keypair::from_seed(&random_bytes::<32>());
-    let key = PrivateKey::new(KeypairData::Ed25519(pair), "homeport").map_err(err)?;
-    let text = key.to_openssh(LineEnding::LF).map_err(err)?;
-    let _ = std::fs::create_dir_all(cx.data_dir());
-    let mut file = std::fs::OpenOptions::new();
-    file.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
-    std::io::Write::write_all(&mut file.open(&path).map_err(err)?, text.as_bytes()).map_err(err)?;
-    Ok(key)
-}
-/// The key's `authorized_keys` line and the part that identifies it.
-fn public_line(key: &PrivateKey) -> Result<(String, String)> {
-    let line = key.public_key().to_openssh().map_err(err)?;
-    let data = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    Ok((line, data))
-}
-
-/// The server's key is remembered at the first connection; a different key
-/// later (also another algorithm) refuses the connection.
-struct Trust {
-    host: String,
-    port: u16,
-    known_hosts: PathBuf,
-}
-impl russh::client::Handler for Trust {
-    type Error = russh::Error;
-    async fn check_server_key(
-        &mut self,
-        server: &russh::keys::PublicKeyOrCertificate,
-    ) -> std::result::Result<bool, Self::Error> {
-        use russh::keys::known_hosts::{known_host_keys_path, learn_known_hosts_path};
-        let key = server.public_key();
-        let known = known_host_keys_path(&self.host, self.port, &self.known_hosts)?;
-        if known.is_empty() {
-            learn_known_hosts_path(&self.host, self.port, &key, &self.known_hosts)?;
-        }
-        Ok(known.is_empty() || known.iter().any(|(_, saved)| *saved == key))
-    }
-}
-
-/// What a remote command printed, and its exit code unless the connection
-/// ended first.
-struct Output {
-    code: Option<u32>,
-    text: String,
-}
-
-enum Auth<'a> {
-    Password(&'a str),
-    Key(&'a PrivateKey),
-}
-
-/// How the work that needs root runs.
-enum Sudo {
-    Root,
-    NoPassword,
-    Password(String),
-    /// sudo asks for a password the user did not give.
-    Missing,
-}
-
-struct Ssh {
-    session: russh::client::Handle<Trust>,
-    ip: IpAddr,
-    sudo: Sudo,
-}
-impl Ssh {
-    async fn open(cx: &Cx, host: &str, port: u16, login: &str, auth: Auth<'_>) -> Result<Self> {
-        let host = host.trim();
-        let unreachable =
-            || err("The server does not answer over SSH. Check the address and the SSH port.");
-        let connect = tokio::net::TcpStream::connect((host, port));
-        let socket = tokio::time::timeout(Duration::from_secs(15), connect)
-            .await
-            .map_err(|_| unreachable())?
-            .map_err(|_| unreachable())?;
-        let ip = socket.peer_addr().map_err(err)?.ip();
-        let trust = Trust {
-            host: host.into(),
-            port,
-            known_hosts: cx.data_dir().join("known_hosts"),
-        };
-        let config = russh::client::Config {
-            inactivity_timeout: Some(Duration::from_secs(1800)),
-            ..Default::default()
-        };
-        let handshake = async {
-            let mut session = russh::client::connect_stream(config.into(), socket, trust)
-                .await
-                .map_err(|e| match e {
-                    russh::Error::UnknownKey => err("The server's SSH key has changed since the last connection. If the server was reinstalled, remove its line from known_hosts in the plugin's data folder."),
-                    e => err(format!("The SSH connection failed: {e}")),
-                })?;
-            let login = login.trim();
-            let accepted = match auth {
-                Auth::Password(password) => session.authenticate_password(login, password).await,
-                Auth::Key(key) => {
-                    let key = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None);
-                    session.authenticate_publickey(login, key).await
-                }
-            };
-            if !accepted.map_err(err)?.success() {
-                match auth {
-                    Auth::Password(_) => bail!("The server refused the SSH login or password."),
-                    Auth::Key(_) => bail!(
-                        "The server no longer accepts Homeport's key. Connect the server again with its SSH password."
-                    ),
-                }
-            }
-            Ok(session)
-        };
-        let session = tokio::time::timeout(Duration::from_secs(45), handshake)
-            .await
-            .map_err(|_| err("The SSH connection timed out."))??;
-        let mut ssh = Self {
-            session,
-            ip,
-            sudo: Sudo::Root,
-        };
-        if ssh.sh("id -u").await?.trim() != "0" {
-            let free = ssh.run("sudo -n true", b"", |_| {}).await?;
-            ssh.sudo = if free.code == Some(0) {
-                Sudo::NoPassword
-            } else {
-                Sudo::Missing
-            };
-        }
-        Ok(ssh)
-    }
-    /// Sign in with homeport's key; `sudo` is the password for sudo, if needed.
-    async fn key(cx: &Cx, server: &Server, sudo: &str) -> Result<Self> {
-        let key = key(cx)?;
-        let mut ssh = Self::open(
-            cx,
-            &server.host,
-            server.ssh_port,
-            &server.ssh_login,
-            Auth::Key(&key),
-        )
-        .await?;
-        if matches!(ssh.sudo, Sudo::Missing) && !sudo.is_empty() {
-            let line = format!("{sudo}\n");
-            let tried = ssh.run("sudo -S -p '' true 2>/dev/null", line.as_bytes(), |_| {});
-            if tried.await?.code != Some(0) {
-                bail!("The server refused the password for sudo.");
-            }
-            ssh.sudo = Sudo::Password(line);
-        }
-        Ok(ssh)
-    }
-
-    /// `command` run as root without asking; `None` when sudo needs a password.
-    fn as_root(&self, command: &str) -> Option<String> {
-        match self.sudo {
-            Sudo::Root => Some(command.to_owned()),
-            Sudo::NoPassword => Some(format!("sudo -n sh -c {}", quote(command))),
-            Sudo::Password(_) | Sudo::Missing => None,
-        }
-    }
-    /// Run `command`, feeding it `input`; `line` sees every finished output line.
-    async fn run(&self, command: &str, input: &[u8], mut line: impl FnMut(&str)) -> Result<Output> {
-        let mut channel = self.session.channel_open_session().await.map_err(err)?;
-        channel.exec(true, command).await.map_err(err)?;
-        if !input.is_empty() {
-            channel.data(input).await.map_err(err)?;
-        }
-        channel.eof().await.map_err(err)?;
-        let (mut text, mut code, mut seen) = (String::new(), None, 0);
-        while let Some(message) = channel.wait().await {
-            match message {
-                russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. } => {
-                    text.push_str(&String::from_utf8_lossy(&data));
-                    while let Some(end) = text[seen..].find('\n') {
-                        // A progress line redrawn with \r: its last state.
-                        line(
-                            text[seen..seen + end]
-                                .rsplit('\r')
-                                .next()
-                                .unwrap_or_default(),
-                        );
-                        seen += end + 1;
-                    }
-                }
-                russh::ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
-                _ => {}
-            }
-        }
-        if seen < text.len() {
-            line(text[seen..].rsplit('\r').next().unwrap_or_default());
-        }
-        Ok(Output { code, text })
-    }
-    /// Run a short command that must succeed.
-    async fn sh(&self, command: &str) -> Result<String> {
-        self.send(command, b"").await
-    }
-    async fn send(&self, command: &str, input: &[u8]) -> Result<String> {
-        let run = self.run(command, input, |_| {});
-        let out = tokio::time::timeout(Duration::from_secs(60), run)
-            .await
-            .map_err(|_| err("The server stopped answering."))??;
-        if out.code != Some(0) {
-            bail!("The server could not run `{command}`: {}", out.text.trim());
-        }
-        Ok(out.text)
-    }
-    /// `~/…` in the home folder of the SSH login (not root's when using sudo).
-    async fn resolve(&self, directory: &str) -> Result<String> {
-        match directory.strip_prefix('~') {
-            Some(rest) => Ok(format!("{}{rest}", self.home().await?)),
-            None => Ok(directory.to_owned()),
-        }
-    }
-    /// The home folder of the SSH login: what the installer keeps on the
-    /// server goes there.
-    async fn home(&self) -> Result<String> {
-        let home = self.sh("printf '%s' \"$HOME\"").await?;
-        let home = home.trim().trim_end_matches('/');
-        if !home.starts_with('/') || home.contains(['\'', '\n']) {
-            bail!("The server did not tell the home folder of the SSH login.");
-        }
-        Ok(home.to_owned())
-    }
-    async fn upload(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        let command = format!("umask 077; cat > {}", quote(path));
-        self.send(&command, bytes).await.map(drop)
-    }
-    /// The panel file, if homeport is installed.
-    async fn panel(&self) -> Result<Option<Panel>> {
-        let command = format!("cat ~/{PANEL_FILE} 2>/dev/null || true");
-        Ok(Panel::parse(&self.sh(&command).await?))
-    }
-    /// A new temporary folder for the uploaded files.
-    async fn stage(&self) -> Result<String> {
-        let stage = self.sh("umask 077; mktemp -d /tmp/homeport-install.XXXXXX");
-        Ok(stage.await?.trim().to_owned())
-    }
-    /// Run the uploaded `script` as root; `line` sees its output. Without an
-    /// exit code (Stop, timeout, lost connection) the outcome on the server
-    /// is unknown, and that is an error.
-    async fn run_as_root(&self, cx: &Cx, script: &str, line: impl FnMut(&str)) -> Result<Output> {
-        let (command, password) = match &self.sudo {
-            Sudo::Root => (format!("sh {script}"), &b""[..]),
-            Sudo::NoPassword => (format!("sudo -n sh {script}"), &b""[..]),
-            Sudo::Password(password) => (format!("sudo -S -p '' sh {script}"), password.as_bytes()),
-            Sudo::Missing => bail!("Enter the password for sudo."),
-        };
-        let run = self.run(&command, password, line);
-        match tokio::time::timeout(Duration::from_secs(1800), cx.or_cancel(run)).await {
-            Ok(Ok(Ok(out @ Output { code: Some(_), .. }))) => Ok(out),
-            Ok(Err(cancelled)) => Err(cancelled),
-            _ => bail!("The connection to the server was lost before the work was done."),
-        }
-    }
-    /// Upload `body` as a script, run it as root with the progress shown and
-    /// remove it again. A failure explains itself with `what`.
-    async fn script(&self, progress: &Progress<'_>, what: &str, body: String) -> Result<()> {
-        if matches!(self.sudo, Sudo::Missing) {
-            bail!("Enter the password for sudo.");
-        }
-        let stage = self.stage().await?;
-        let path = format!("{stage}/script.sh");
-        let result = async {
-            let body = format!("STAGE={}\n{body}", quote(&stage));
-            self.upload(&path, body.as_bytes()).await?;
-            progress.cx.checkpoint()?;
-            let mut reason = None;
-            let run = self.run_as_root(progress.cx, &path, |l| progress.line(l, &mut reason));
-            let out = run.await?;
-            if out.code != Some(0) {
-                let why = reason.unwrap_or_else(|| last_lines(what, &out.text, progress.secrets));
-                bail!("{why}");
-            }
-            Ok(())
-        }
-        .await;
-        let _ = self.sh(&format!("rm -rf -- {}", quote(&stage))).await;
-        result
-    }
-}
-
 /// An action's progress: the job's steps, the page's status and the log.
-struct Progress<'a> {
-    cx: &'a Cx,
+pub(crate) struct Progress<'a> {
+    pub cx: &'a Cx,
     host: String,
-    secrets: &'a [String],
+    pub secrets: &'a [String],
     steps: u64,
     done: std::sync::atomic::AtomicU64,
 }
@@ -522,7 +225,7 @@ impl<'a> Progress<'a> {
     }
     /// A line of a script: `::step::` is progress, `::error::` the reason
     /// it failed, the rest goes to the log.
-    fn line(&self, line: &str, reason: &mut Option<String>) {
+    pub fn line(&self, line: &str, reason: &mut Option<String>) {
         if let Some(text) = line.strip_prefix("::step::") {
             self.step(text);
         } else if let Some(text) = line.strip_prefix("::error::") {
@@ -539,12 +242,18 @@ impl<'a> Progress<'a> {
 
 /// `<address>.sslip.io` resolves to the address itself: a certificate
 /// without owning a domain.
-fn domain(settings: &Settings, ip: IpAddr) -> Result<String> {
+fn domain(settings: &Settings, ip: Option<IpAddr>) -> Result<String> {
     if !settings.domain.is_empty() {
         return Ok(settings.domain.clone());
     }
     match ip {
-        IpAddr::V4(v4) if !(v4.is_private() || v4.is_loopback() || v4.is_link_local()) => {
+        // 198.18.0.0/15 is where Fake IP answers come from, not a server.
+        Some(IpAddr::V4(v4))
+            if !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 198 && v4.octets()[1] & 0xfe == 18)) =>
+        {
             Ok(format!("{}.sslip.io", v4.to_string().replace('.', "-")))
         }
         _ => bail!("Without a domain the server needs a public IPv4 address. Enter your domain."),
@@ -556,7 +265,7 @@ const LOG_LINES: usize = 400;
 
 /// Add a line to the log, with the secrets hidden.
 pub fn log(cx: &Cx, secrets: &[String], line: &str) {
-    let mut line = line.trim_end().to_owned();
+    let mut line = plain(line.trim_end());
     for secret in secrets {
         if !secret.is_empty() {
             line = line.replace(secret.as_str(), "•••");
@@ -569,6 +278,27 @@ pub fn log(cx: &Cx, secrets: &[String], line: &str) {
     });
 }
 
+/// `text` without terminal colour codes (`ESC[…m`) that container logs carry.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // ESC [ parameters, up to the final letter.
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Sign in with the password, let homeport's key in, read what the server
 /// has and save it as a server (the same one when connected before).
 pub async fn connect(cx: &Cx, access: &Access) -> Result<Id> {
@@ -577,33 +307,44 @@ pub async fn connect(cx: &Cx, access: &Access) -> Result<Id> {
     }
     let secrets = access.secrets();
     let progress = Progress::new(cx, &access.host, &secrets, 4);
-    let (host, login) = (access.host.trim(), access.login.trim());
-    progress.step(&format!("Connecting to {host}:{}", access.ssh_port));
+    let (host, login, port) = (access.host.trim(), access.login.trim(), access.ssh_port);
+    progress.step(&format!("Connecting to {host}:{port}"));
     let earlier = (cx.get(&SERVERS).iter())
-        .find(|s| s.host == host && s.ssh_login == login)
+        .find(|s| s.host == host && s.ssh_port == port && s.ssh_login == login)
         .cloned();
-    if access.password.is_empty() && earlier.is_none() {
-        bail!("Enter the SSH password.");
-    }
     let key = key(cx)?;
+    // Homeport's key first (a server connected before), then the user's own.
+    let keys: Vec<_> = [key.clone()].into_iter().chain(user_keys()).collect();
     let auth = match access.password.as_str() {
-        "" => Auth::Key(&key),
+        "" => Auth::Keys(&keys),
         password => Auth::Password(password),
     };
-    let ssh = Ssh::open(cx, host, access.ssh_port, login, auth).await?;
+    let ssh = Ssh::open(cx, host, port, login, auth).await.map_err(|e| {
+        match (e.code.as_str(), keys.len()) {
+            (KEY_REFUSED, 1) => {
+                err("Enter the SSH password: there is no SSH key without a passphrase in ~/.ssh.")
+            }
+            (KEY_REFUSED, _) => {
+                err("The server refused your SSH keys from ~/.ssh. Enter the SSH password.")
+            }
+            _ => e,
+        }
+    })?;
     log(cx, &secrets, &format!("Signed in as {login}"));
-    if !access.password.is_empty() {
+    if ssh.accepted != Some(0) {
         progress.step("Letting Homeport's key in");
         let (line, data) = public_line(&key)?;
+        // A file without a final line break would glue our key to its last one.
         ssh.sh(&format!(
-            "umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; \
-             grep -qF {} ~/.ssh/authorized_keys || echo {} >> ~/.ssh/authorized_keys",
+            "umask 077; mkdir -p ~/.ssh; f=~/.ssh/authorized_keys; touch \"$f\"; \
+             grep -qF {} \"$f\" || {{ if [ -s \"$f\" ] && [ -n \"$(tail -c1 \"$f\")\" ]; then echo >> \"$f\"; fi; \
+             echo {} >> \"$f\"; }}",
             quote(&data),
             quote(&line)
         ))
         .await?;
         // Some servers take no keys at all, or not from this file.
-        Ssh::open(cx, host, access.ssh_port, login, Auth::Key(&key))
+        Ssh::open(cx, host, port, login, Auth::Keys(std::slice::from_ref(&key)))
             .await
             .map_err(|_| {
                 err("The server does not accept SSH keys for this login. Turn on PubkeyAuthentication in its SSH settings.")
@@ -616,8 +357,9 @@ pub async fn connect(cx: &Cx, access: &Access) -> Result<Id> {
     let panel = ssh.panel().await?;
     let mut server = Server {
         id: earlier.as_ref().map_or_else(Id::random, |s| s.id),
+        name: earlier.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
         host: host.into(),
-        ssh_port: access.ssh_port,
+        ssh_port: port,
         ssh_login: login.into(),
         system: system.trim().into(),
         sudo_password: matches!(ssh.sudo, Sudo::Missing),
@@ -658,11 +400,20 @@ fn adopt(server: &mut Server, panel: Panel) {
     server.ready = true;
 }
 
-/// The panel file again (another homeport may have installed or cleaned up
-/// meanwhile), then whether the panel answers and which image it runs.
-/// `None`: nothing is installed.
-pub async fn check(cx: &Cx, server: &Server) -> Result<Option<(Health, Option<Release>)>> {
-    let ssh = Ssh::key(cx, server, "").await?;
+/// What a check found on a server.
+pub struct Checked {
+    /// `None`: nothing is installed.
+    pub health: Option<Health>,
+    pub release: Option<Release>,
+    pub load: Option<Load>,
+}
+
+/// The load, the panel file again (another homeport may have installed or
+/// cleaned up meanwhile), then whether the panel answers and which image it runs.
+pub async fn check(cx: &Cx, server: &Server) -> Result<Checked> {
+    let sudo = cx.live(&SUDO).get(&server.id).cloned().unwrap_or_default();
+    let ssh = Ssh::key(cx, server, &sudo).await?;
+    let load = ssh.sh(LOAD).await.ok().and_then(|text| Load::parse(&text));
     let mut fresh = server.clone();
     match ssh.panel().await? {
         Some(panel) => adopt(&mut fresh, panel),
@@ -677,10 +428,15 @@ pub async fn check(cx: &Cx, server: &Server) -> Result<Option<(Health, Option<Re
         }
     }
     if fresh != *server {
-        save(cx, fresh.clone()).await?;
+        let found = fresh.clone();
+        change(cx, server.id, move |s| installation(s, &found)).await?;
     }
     if !fresh.installed() || !fresh.ready {
-        return Ok(None);
+        return Ok(Checked {
+            health: None,
+            release: None,
+            load,
+        });
     }
     let out = ssh
         .run(
@@ -698,7 +454,57 @@ pub async fn check(cx: &Cx, server: &Server) -> Result<Option<(Health, Option<Re
         _ if out.code != Some(0) => Health::Fails("The panel does not answer.".into()),
         code => Health::Fails(format!("The panel answers with HTTP {code}.")),
     };
-    Ok(Some((health, release(&ssh, &fresh.directory).await)))
+    Ok(Checked {
+        health: Some(health),
+        release: release(&ssh, &fresh.directory).await,
+        load,
+    })
+}
+
+/// Busy and total CPU time a second apart, memory, the root disk and the uptime.
+const LOAD: &str = "head -n1 /proc/stat; sleep 1; head -n1 /proc/stat; \
+    awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print \"memory\", t, a}' /proc/meminfo; \
+    df -Pk / | awk 'NR==2{print \"disk\", $2, $4}'; \
+    awk '{print \"uptime\", int($1)}' /proc/uptime";
+
+impl Load {
+    fn parse(text: &str) -> Option<Self> {
+        let numbers = |line: &str| -> Vec<u64> {
+            line.split_whitespace()
+                .skip(1)
+                .filter_map(|n| n.parse().ok())
+                .collect()
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let line = |key: &str| {
+            lines
+                .iter()
+                .find(|l| l.starts_with(key))
+                .map(|l| numbers(l))
+        };
+        let cpu: Vec<Vec<u64>> = (lines.iter())
+            .filter(|l| l.starts_with("cpu "))
+            .map(|l| numbers(l))
+            .collect();
+        // user nice system idle iowait …: idle and iowait are not busy.
+        let times = |t: &Vec<u64>| -> Option<(u64, u64)> {
+            Some((t.iter().sum(), t.get(3)? + t.get(4).unwrap_or(&0)))
+        };
+        let (total0, idle0) = times(cpu.first()?)?;
+        let (total1, idle1) = times(cpu.get(1)?)?;
+        let used = |total: u64, free: u64| match total {
+            0 => 0,
+            total => (100 * total.saturating_sub(free) / total).min(100) as u8,
+        };
+        let memory = line("memory")?;
+        let disk = line("disk")?;
+        Some(Self {
+            cpu: used(total1.saturating_sub(total0), idle1.saturating_sub(idle0)),
+            memory: used(*memory.first()?, *memory.get(1)?),
+            disk: used(*disk.first()?, *disk.get(1)?),
+            uptime: *line("uptime")?.first()?,
+        })
+    }
 }
 
 /// The image the panel runs, and whether its registry has a newer one
@@ -716,12 +522,16 @@ async fn release(ssh: &Ssh, directory: &str) -> Option<Release> {
          id=$(docker inspect -f '{{{{.Image}}}}' \"$c\") || exit 1\n\
          echo \"image=$ref\"\n\
          docker image inspect -f 'created={{{{.Created}}}}{{{{range .RepoDigests}}}} digest={{{{.}}}}{{{{end}}}}' \"$id\" || exit 1\n\
-         echo \"version=$(docker exec \"$c\" /app/homeport --version 2>/dev/null)\"\n",
+         echo \"version=$(docker exec \"$c\" /app/homeport --version 2>/dev/null)\"\n\
+         echo \"services=$(docker compose ps -q --status running | wc -l) $(docker compose ps -aq | wc -l)\"\n\
+         grep '^ACME_EMAIL=' .env\n\
+         [ -f /etc/sysctl.d/99-homeport-disable-ipv6.conf ] && echo ipv6=off\n\
+         exit 0\n",
         quote(directory)
     );
     // A stuck container must not hold the check.
-    let command = ssh.as_root(&script)?;
-    let run = ssh.run(&command, b"", |_| {});
+    let (command, input) = ssh.as_root(&script)?;
+    let run = ssh.run(&command, input, |_| {});
     let out = tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .ok()?
@@ -740,6 +550,10 @@ async fn release(ssh: &Ssh, directory: &str) -> Option<Release> {
     Some(Release {
         version: running.version(),
         update,
+        image: running.image,
+        email: running.email,
+        ipv6_off: running.ipv6_off,
+        services: running.services,
     })
 }
 
@@ -753,6 +567,9 @@ struct Running {
     digests: Vec<String>,
     /// Empty when the image's homeport does not tell it.
     version: String,
+    email: String,
+    ipv6_off: bool,
+    services: Option<(u32, u32)>,
 }
 impl Running {
     fn parse(text: &str) -> Option<Self> {
@@ -763,6 +580,13 @@ impl Running {
             } else if let Some(version) = line.strip_prefix("version=") {
                 let version = version.trim().strip_prefix("homeport ").unwrap_or_default();
                 running.version = version.into();
+            } else if let Some(email) = line.strip_prefix("ACME_EMAIL=") {
+                running.email = email.trim().trim_matches('\'').into();
+            } else if line.trim() == "ipv6=off" {
+                running.ipv6_off = true;
+            } else if let Some(counts) = line.strip_prefix("services=") {
+                let mut n = counts.split_whitespace().filter_map(|n| n.parse().ok());
+                running.services = n.next().zip(n.next());
             } else {
                 for word in line.split_whitespace() {
                     if let Some(created) = word.strip_prefix("created=") {
@@ -788,106 +612,6 @@ impl Running {
     }
 }
 
-/// The manifest types a multi-platform image is published with.
-const MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, \
-    application/vnd.docker.distribution.manifest.list.v2+json, \
-    application/vnd.oci.image.manifest.v1+json, \
-    application/vnd.docker.distribution.manifest.v2+json";
-
-/// The digest the registry publishes `image` at now, asked from the server
-/// (it is the one that downloads updates).
-async fn published(ssh: &Ssh, image: &str) -> Option<String> {
-    let (host, repository, tag) = reference(image)?;
-    let url = format!("https://{host}/v2/{repository}/manifests/{tag}");
-    let curl = "curl -sS --connect-timeout 10 --max-time 20";
-    let head = |token: Option<&str>| {
-        let auth = token.map_or_else(String::new, |t| {
-            format!(" -H {}", quote(&format!("Authorization: Bearer {t}")))
-        });
-        format!(
-            "{curl} -I -H {}{auth} {}",
-            quote(&format!("Accept: {MANIFESTS}")),
-            quote(&url)
-        )
-    };
-    let mut headers = ssh.sh(&head(None)).await.ok()?;
-    // Public images too want an anonymous token first.
-    if status(&headers) == Some(401) {
-        let challenge = header(&headers, "www-authenticate")?;
-        let scope = param(challenge, "scope")
-            .map_or_else(|| format!("repository:{repository}:pull"), str::to_owned);
-        let mut command = format!("{curl} --get {}", quote(param(challenge, "realm")?));
-        command += &format!(" --data-urlencode {}", quote(&format!("scope={scope}")));
-        if let Some(service) = param(challenge, "service") {
-            command += &format!(" --data-urlencode {}", quote(&format!("service={service}")));
-        }
-        let token = token(&ssh.sh(&command).await.ok()?)?;
-        headers = ssh.sh(&head(Some(&token))).await.ok()?;
-    }
-    (status(&headers) == Some(200))
-        .then(|| header(&headers, "docker-content-digest").map(str::to_owned))
-        .flatten()
-}
-
-/// The registry, repository and tag of an image reference; `None` for one
-/// pinned to a digest, which has no updates.
-fn reference(image: &str) -> Option<(String, String, String)> {
-    if image.contains('@') {
-        return None;
-    }
-    let (name, tag) = match image.rsplit_once(':') {
-        Some((name, tag)) if !tag.contains('/') => (name, tag),
-        _ => (image, "latest"),
-    };
-    let (host, repository) = match name.split_once('/') {
-        Some(("docker.io", repository)) => ("registry-1.docker.io", repository.to_owned()),
-        Some((host, repository)) if host.contains(['.', ':']) || host == "localhost" => {
-            (host, repository.to_owned())
-        }
-        Some(_) => ("registry-1.docker.io", name.to_owned()),
-        None => ("registry-1.docker.io", format!("library/{name}")),
-    };
-    // Docker Hub's official images also live under library/.
-    let repository = match (host, repository.contains('/')) {
-        ("registry-1.docker.io", false) => format!("library/{repository}"),
-        _ => repository,
-    };
-    Some((host.into(), repository, tag.into()))
-}
-
-/// The status code of the last response in curl's headers.
-fn status(headers: &str) -> Option<u16> {
-    let line = headers.lines().rfind(|l| l.starts_with("HTTP/"))?;
-    line.split_whitespace().nth(1)?.parse().ok()
-}
-fn header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
-    headers.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
-    })
-}
-/// `key="value"` of a `WWW-Authenticate: Bearer …` challenge.
-fn param<'a>(challenge: &'a str, key: &str) -> Option<&'a str> {
-    let pattern = format!("{key}=\"");
-    let start = challenge
-        .match_indices(&pattern)
-        .find(|(i, _)| *i == 0 || challenge[..*i].ends_with([' ', ',']))?
-        .0
-        + pattern.len();
-    let len = challenge[start..].find('"')?;
-    Some(&challenge[start..start + len])
-}
-/// The `"token"` of a registry's token answer.
-fn token(json: &str) -> Option<String> {
-    let rest = &json[json.find("\"token\"")? + 7..];
-    let rest = rest
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start()
-        .strip_prefix('"')?;
-    Some(rest[..rest.find('"')?].to_owned())
-}
-
 pub async fn install(cx: &Cx, server: &Server, settings: &Settings, sudo: &str) -> Result<()> {
     if let Some(problem) = settings.problem(server.ssh_port) {
         bail!("{problem}");
@@ -899,18 +623,19 @@ pub async fn install(cx: &Cx, server: &Server, settings: &Settings, sudo: &str) 
     if matches!(ssh.sudo, Sudo::Missing) {
         bail!("Enter the password for sudo.");
     }
-    if settings.disable_ipv6 && ssh.ip.is_ipv6() {
+    let address = ssh.address().await;
+    if settings.disable_ipv6 && address.is_some_and(|ip| ip.is_ipv6()) {
         bail!(
             "This connection uses IPv6. Connect the server by its IPv4 address, or leave IPv6 on."
         );
     }
     let home = ssh.home().await?;
     let directory = ssh.resolve(&settings.directory).await?;
-    let domain = domain(settings, ssh.ip)?;
+    let domain = domain(settings, address)?;
     let (panel, auth) = (format!("panel.{domain}"), format!("auth.{domain}"));
     // Installing again updates the installation, with the same panel
     // password unless a new one is given.
-    let mut record = Server {
+    let record = Server {
         panel: format!("https://{panel}:{}", settings.https_port),
         login: settings.panel_login.clone(),
         password: match settings.panel_password.as_str() {
@@ -965,7 +690,8 @@ pub async fn install(cx: &Cx, server: &Server, settings: &Settings, sudo: &str) 
         }
         cx.checkpoint()?;
         // Saved before the server changes: its password is never lost.
-        save(cx, record.clone()).await?;
+        let saving = record.clone();
+        change(cx, server.id, move |s| installation(s, &saving)).await?;
         let (mut reason, mut created) = (None, false);
         let script = format!("{stage}/install.sh");
         // An unknown outcome on the server keeps the record as it is.
@@ -984,14 +710,14 @@ pub async fn install(cx: &Cx, server: &Server, settings: &Settings, sudo: &str) 
                 ssh.upload(&format!("{home}/{PANEL_FILE}"), file.to_file().as_bytes())
                     .await?;
                 progress.done(&format!("Installed. The panel is at {}", record.panel));
-                record.ready = true;
-                save(cx, record.clone()).await
+                change(cx, server.id, |s| s.ready = true).await
             }
             // The script stopped with a reason; what it set up stays for the next run.
             Output { text, .. } => {
                 if !created {
                     // Nothing of this installation is on the server: as before it.
-                    save(cx, server.clone()).await?;
+                    let before = server.clone();
+                    change(cx, server.id, move |s| installation(s, &before)).await?;
                 }
                 Err(err(reason.unwrap_or_else(|| {
                     last_lines("The installation", &text, &secrets)
@@ -1042,11 +768,12 @@ pub async fn logs(cx: &Cx, server: &Server, sudo: &str) -> Result<()> {
 /// Lines of each service in the logs; the three of them fit in the log.
 const LOG_TAIL: usize = 100;
 
-/// Remove homeport and what its installer added, the panel file and
-/// homeport's key; then the server leaves the list.
+/// Remove homeport (containers, images, files), the panel file and
+/// homeport's key; Docker and the system settings stay. Then the server
+/// leaves the list.
 pub async fn clean(cx: &Cx, server: &Server, sudo: &str) -> Result<()> {
     let secrets = [sudo.to_owned()];
-    let progress = Progress::new(cx, &server.host, &secrets, 8);
+    let progress = Progress::new(cx, &server.host, &secrets, 5);
     progress.step(&format!("Connecting to {}", server.host));
     let ssh = Ssh::key(cx, server, sudo).await?;
     let home = ssh.home().await?;
@@ -1063,23 +790,40 @@ pub async fn clean(cx: &Cx, server: &Server, sudo: &str) -> Result<()> {
     ssh.script(&progress, "Cleaning up", body).await?;
     progress.step("Removing Homeport's key");
     let (_, data) = public_line(&key(cx)?)?;
+    // grep exits with 1 when no line is left, 2 on an error: then the file stays.
     ssh.sh(&format!(
-        "f=~/.ssh/authorized_keys; if [ -f \"$f\" ]; then grep -vF {} \"$f\" > \"$f.homeport\" || true; \
-         cat \"$f.homeport\" > \"$f\"; rm -f \"$f.homeport\"; fi",
+        "f=~/.ssh/authorized_keys; [ -f \"$f\" ] || exit 0; grep -vF {} \"$f\" > \"$f.homeport\"; \
+         rc=$?; if [ $rc -le 1 ]; then cat \"$f.homeport\" > \"$f\"; fi; rm -f \"$f.homeport\"; [ $rc -le 1 ]",
         quote(&data)
     ))
     .await?;
     progress.done(&format!("Cleaned up {}", server.host));
-    let id = server.id;
-    cx.update_live(&crate::HEALTH, |h| drop(h.remove(&id)));
-    cx.update_live(&RELEASES, |r| drop(r.remove(&id)));
+    Ok(())
+}
+
+/// Change a server that is still in the list: a check or an action that
+/// finishes after Forget does not bring it back, nor undo a rename.
+async fn change(cx: &Cx, id: Id, f: impl FnOnce(&mut Server) + Send + 'static) -> Result<()> {
     cx.write(move |w| {
-        w.update(&SERVERS, |all| all.retain(|s| s.id != id));
+        w.update(&SERVERS, |all| {
+            if let Some(server) = all.iter_mut().find(|s| s.id == id) {
+                f(server);
+            }
+        });
         Ok(())
     })
     .await
 }
+/// The installation of `from` (panel, sign-in, folder) on `to`.
+fn installation(to: &mut Server, from: &Server) {
+    to.panel = from.panel.clone();
+    to.login = from.login.clone();
+    to.password = from.password.clone();
+    to.directory = from.directory.clone();
+    to.ready = from.ready;
+}
 
+/// Add a server, or replace the one connected before.
 async fn save(cx: &Cx, record: Server) -> Result<()> {
     cx.write(move |w| {
         w.update(&SERVERS, |all| {
@@ -1094,7 +838,7 @@ async fn save(cx: &Cx, record: Server) -> Result<()> {
 }
 
 /// The end of the server's output for a failure the script did not explain.
-fn last_lines(what: &str, text: &str, secrets: &[String]) -> String {
+pub(crate) fn last_lines(what: &str, text: &str, secrets: &[String]) -> String {
     let lines: Vec<&str> = text
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with("::"))
@@ -1171,6 +915,7 @@ mod tests {
     fn an_installed_server_is_updated_with_its_own_settings() {
         let server = Server {
             id: Id::random(),
+            name: String::new(),
             host: "203.0.113.7".into(),
             ssh_port: 22,
             ssh_login: "root".into(),
@@ -1182,7 +927,7 @@ mod tests {
             directory: "/srv/homeport".into(),
             ready: true,
         };
-        let s = Settings::of(&server);
+        let s = Settings::of(&server, None);
         assert_eq!(
             (s.domain.as_str(), s.https_port, s.panel_login.as_str()),
             ("example.com", 9443, "me")
@@ -1192,23 +937,33 @@ mod tests {
             panel: "https://panel.203-0-113-7.sslip.io:8443".into(),
             ..server
         };
-        assert_eq!(Settings::of(&sslip).domain, "");
+        assert_eq!(Settings::of(&sslip, None).domain, "");
+        let release = Release {
+            image: "ghcr.io/me/homeport:edge".into(),
+            email: "me@example.com".into(),
+            ..Release::default()
+        };
+        let s = Settings::of(&sslip, Some(&release));
+        assert_eq!(
+            (s.image.as_str(), s.email.as_str(), s.disable_ipv6),
+            ("ghcr.io/me/homeport:edge", "me@example.com", false)
+        );
     }
     #[test]
     fn the_automatic_domain_needs_a_public_ipv4_address() {
         let s = Settings::default();
         assert_eq!(
-            domain(&s, "203.0.113.7".parse().unwrap()).unwrap(),
+            domain(&s, "203.0.113.7".parse().ok()).unwrap(),
             "203-0-113-7.sslip.io"
         );
-        assert!(domain(&s, "192.168.1.5".parse().unwrap()).is_err());
-        assert!(domain(&s, "2001:db8::1".parse().unwrap()).is_err());
+        assert!(domain(&s, "192.168.1.5".parse().ok()).is_err());
+        assert!(domain(&s, "2001:db8::1".parse().ok()).is_err());
         let own = Settings {
             domain: "example.com".into(),
             ..s
         };
         assert_eq!(
-            domain(&own, "2001:db8::1".parse().unwrap()).unwrap(),
+            domain(&own, "2001:db8::1".parse().ok()).unwrap(),
             "example.com"
         );
     }
@@ -1221,51 +976,6 @@ mod tests {
         );
     }
     #[test]
-    fn image_references_name_their_registry() {
-        let r = |image: &str| reference(image).map(|(h, r, t)| format!("{h} {r} {t}"));
-        assert_eq!(
-            r("ghcr.io/s-vin/homeport:latest").as_deref(),
-            Some("ghcr.io s-vin/homeport latest")
-        );
-        assert_eq!(
-            r("nginx").as_deref(),
-            Some("registry-1.docker.io library/nginx latest")
-        );
-        assert_eq!(
-            r("docker.io/nginx:1.27").as_deref(),
-            Some("registry-1.docker.io library/nginx 1.27")
-        );
-        assert_eq!(
-            r("owner/app:v2").as_deref(),
-            Some("registry-1.docker.io owner/app v2")
-        );
-        assert_eq!(
-            r("localhost:5000/app").as_deref(),
-            Some("localhost:5000 app latest")
-        );
-        assert_eq!(r("ghcr.io/a/b@sha256:00"), None);
-    }
-    #[test]
-    fn the_registry_answers_are_read() {
-        let first = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 401 \r\ncontent-type: application/json\r\n\
-            www-authenticate: Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\",scope=\"repository:s-vin/homeport:pull\"\r\n";
-        assert_eq!(status(first), Some(401));
-        let challenge = header(first, "WWW-Authenticate").unwrap();
-        assert_eq!(param(challenge, "realm"), Some("https://ghcr.io/token"));
-        assert_eq!(param(challenge, "service"), Some("ghcr.io"));
-        assert_eq!(
-            param(challenge, "scope"),
-            Some("repository:s-vin/homeport:pull")
-        );
-        assert_eq!(
-            token(r#"{"access_token": "x", "token" : "abc.def"}"#).as_deref(),
-            Some("abc.def")
-        );
-        let ok = "HTTP/1.1 200 OK\r\nDocker-Content-Digest: sha256:12ab\r\n";
-        assert_eq!(status(ok), Some(200));
-        assert_eq!(header(ok, "docker-content-digest"), Some("sha256:12ab"));
-    }
-    #[test]
     fn the_running_image_is_read_from_docker() {
         let text = "image=ghcr.io/s-vin/homeport:latest\n\
             created=2026-11-20T12:00:00.5Z digest=ghcr.io/s-vin/homeport@sha256:aa\n\
@@ -1273,18 +983,36 @@ mod tests {
         let running = Running::parse(text).unwrap();
         assert_eq!(running.digests, ["sha256:aa"]);
         assert_eq!(running.version(), "0.2.0 · built 2026-11-20");
+        assert_eq!(running.services, None);
+        let full = Running::parse(&format!(
+            "{text}services=2 3\nACME_EMAIL='me@example.com'\nipv6=off\n"
+        ))
+        .unwrap();
+        assert_eq!(full.services, Some((2, 3)));
+        assert_eq!(full.email, "me@example.com");
+        assert!(full.ipv6_off);
         let old = Running::parse("image=x\ncreated=2026-11-20T12:00:00Z\nversion=\n").unwrap();
         assert_eq!(old.version(), "Built 2026-11-20");
         assert_eq!(Running::parse("version=\n"), None);
     }
     #[test]
-    #[cfg(unix)]
-    fn shell_quoting_preserves_metacharacters() {
-        let secret = "a' $(touch /tmp/not-created) $HOME \\ b";
-        let output = std::process::Command::new("sh")
-            .args(["-c", &format!("printf %s {}", quote(secret))])
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), secret);
+    fn colour_codes_are_taken_out_of_the_output() {
+        assert_eq!(plain("\u{1b}[32mINFO\u{1b}[0m started"), "INFO started");
+    }
+    #[test]
+    fn the_load_is_read_from_proc() {
+        let text = "cpu  100 0 100 700 100 0 0 0 0 0\n\
+            cpu  150 0 150 750 150 0 0 0 0 0\n\
+            memory 1000 250\ndisk 2000 1500\nuptime 90061\n";
+        assert_eq!(
+            Load::parse(text),
+            Some(Load {
+                cpu: 50,
+                memory: 75,
+                disk: 25,
+                uptime: 90061
+            })
+        );
+        assert_eq!(Load::parse("memory 1 1\n"), None);
     }
 }

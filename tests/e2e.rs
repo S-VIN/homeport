@@ -400,6 +400,28 @@ async fn url_tests_use_the_isolated_route() {
     host.shutdown().await;
 }
 
+/// A check cancelled while it returns its lane (Stop, a finished pass) must
+/// not lose the lane: every lane can be taken again afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_lease_release_keeps_every_check_lane() {
+    use homeport_kernel::mihomo::{CHECK_LANES, Target};
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = start(dir.path()).await;
+    let core = host.kernel().core_api();
+    for _ in 0..3 {
+        let mut leases = Vec::new();
+        for _ in 0..CHECK_LANES {
+            let lease = tokio::time::timeout(Duration::from_secs(10), core.lease(Target::Reject));
+            leases.push(lease.await.expect("a lane is free").unwrap());
+        }
+        for lease in leases {
+            // Polled once, then dropped mid-reset.
+            let _ = tokio::time::timeout(Duration::ZERO, lease.release()).await;
+        }
+    }
+    host.shutdown().await;
+}
+
 /// With a chain exit in use, servers are tested as its entry: a server that
 /// works alone fails when the exit behind it does not answer.
 #[tokio::test(flavor = "multi_thread")]
@@ -712,5 +734,81 @@ async fn auto_select_fails_over_when_the_connected_server_dies() {
         client.get(&url).send().await.unwrap().text().await.unwrap(),
         expected
     );
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_proxy_keeps_its_own_server_and_rules() {
+    use plugin_second_proxy as own;
+    let dir = tempfile::tempdir().unwrap();
+    let (host, inbound) = start(dir.path()).await;
+    let k = host.kernel();
+    let (upstream, _) = fixture(Arc::new(RwLock::new("via own server".into())), 200).await;
+    let (origin, _) = fixture(Arc::new(RwLock::new("from origin".into())), 200).await;
+    let body = Arc::new(RwLock::new(format!(
+        "proxies:\n  - {{name: Own, type: http, server: 127.0.0.1, port: {upstream}}}"
+    )));
+    let (provider, _) = fixture(body, 200).await;
+    // The main connection sends everything directly.
+    let star = |action| Rule {
+        id: Id::random(),
+        pattern: "*".into(),
+        action,
+    };
+    k.cx_for("routing")
+        .call(Add::new(&RULES, star(Route::Direct)))
+        .await
+        .unwrap();
+    let port = free_port().await;
+    let cx = k.cx_for("second-proxy");
+    let url = format!("http://127.0.0.1:{provider}/sub");
+    cx.call(homeport_kernel::Update {
+        state: &own::SETTINGS,
+        change: Box::new(move |s| {
+            s.port = port;
+            s.subscription = url;
+        }),
+    })
+    .await
+    .unwrap();
+    until(&k, "own servers", |k| {
+        !k.snapshot().get(&own::LOADED).servers.is_empty()
+    })
+    .await;
+    let target = format!("http://127.0.0.1:{origin}/probe");
+    let text = |port| {
+        let target = target.clone();
+        async move {
+            let r = proxy_client(port).get(&target).send().await;
+            match r {
+                Ok(r) if r.status().is_success() => r.text().await.unwrap(),
+                _ => "failed".into(),
+            }
+        }
+    };
+    // No server chosen: blocked; the main proxy is not affected.
+    assert_eq!(text(port).await, "failed");
+    assert_eq!(text(inbound.port).await, "from origin");
+    cx.call(own::Select(Some("Own".into()))).await.unwrap();
+    assert_eq!(text(port).await, "via own server");
+    assert_eq!(text(inbound.port).await, "from origin");
+    // Its rules apply only to it, and the main rules not to it.
+    let direct = own::Rule {
+        id: Id::random(),
+        pattern: "127.0.0.1".into(),
+        action: Route::Direct,
+    };
+    cx.call(Add::new(&own::RULES, direct)).await.unwrap();
+    assert_eq!(text(port).await, "from origin");
+    let block = plugin_routing::SetRoute {
+        pattern: "*".into(),
+        action: Route::Block,
+    };
+    k.cx_for("routing").call(block).await.unwrap();
+    assert_eq!(text(inbound.port).await, "failed");
+    assert_eq!(text(port).await, "from origin");
+    // The delay test goes through the server (the fixture refuses the probe URL).
+    cx.call(own::TestAll).await.unwrap();
+    assert!(k.snapshot().live(&own::DELAYS).get("Own").is_some());
     host.shutdown().await;
 }

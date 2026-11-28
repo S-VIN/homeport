@@ -29,7 +29,7 @@ pub static PLUGIN: Plugin = Plugin {
     ..Plugin::DEFAULT
 };
 
-pub static TRAFFIC: State<Traffic> = State::new("statistics.traffic");
+pub static TRAFFIC: Live<Traffic> = Live::new("statistics.traffic");
 
 /// How often the counted bytes are saved.
 const SAVE_EVERY: Duration = Duration::from_secs(5);

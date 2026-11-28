@@ -28,9 +28,10 @@ INSERT INTO name_filters (id, pattern) VALUES
   (new_id(), '*nigeria*'),
   (new_id(), '*albania*');
 
--- First match wins; everything else goes through the selected server.
+-- First match wins; the last rule sends everything else through the selected server.
 INSERT INTO routing_rules (id, pattern, action) VALUES
   (new_id(), 'geosite:category-ads-all', 'Block'),
   (new_id(), 'geoip:private', 'Direct'),
   (new_id(), 'geosite:private', 'Direct'),
-  (new_id(), 'geoip:ru', 'Direct');
+  (new_id(), 'geoip:ru', 'Direct'),
+  (new_id(), '*', 'Proxy');

@@ -151,16 +151,14 @@ fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
             },
         );
         if s.server == Server::Custom {
-            let mut address = Ok(None);
             kit::settings_row(ui, "Address", "", |ui| {
                 let hint = "https://dns.example/dns-query";
-                address = kit::checked_field(ui, "custom", &s.custom, hint, 260., check_address);
+                if let Some(a) =
+                    kit::checked_field(ui, "custom", &s.custom, hint, 260., check_address)
+                {
+                    cx.update("custom", &SETTINGS, move |s| s.custom = a);
+                }
             });
-            match address {
-                Ok(Some(a)) => cx.update("custom", &SETTINGS, move |s| s.custom = a),
-                Err(e) => drop(kit::field_error(ui, &e, None)),
-                Ok(None) => {}
-            }
         }
         let mut fake_ip = s.fake_ip;
         kit::settings_row(

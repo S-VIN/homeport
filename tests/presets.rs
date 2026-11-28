@@ -65,5 +65,6 @@ async fn the_client_preset_proxies_with_tests_and_local_routes() {
     assert!(snap.get(&plugin_servers::auto::AUTO).enabled);
     assert_eq!(snap.get(&plugin_name_filters::FILTERS).len(), 7);
     assert!(rules(&host).contains(&("geoip:ru".into(), Route::Direct)));
+    assert_eq!(rules(&host).last().unwrap(), &("*".into(), Route::Proxy));
     host.shutdown().await;
 }

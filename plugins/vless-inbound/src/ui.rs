@@ -174,15 +174,13 @@ fn server_settings(ui: &mut egui::Ui, cx: &mut UiCx, c: &Settings) {
                 }
             },
         );
-        let mut port = Ok(None);
         field_row(ui, "Port", "", true, |ui| {
-            port = kit::checked_field(ui, "port", &c.port.to_string(), "443", 70., kit::port);
+            if let Some(p) =
+                kit::checked_field(ui, "port", &c.port.to_string(), "443", 70., kit::port)
+            {
+                cx.update("port", &CONFIG, move |s| s.port = p);
+            }
         });
-        match port {
-            Ok(Some(p)) => cx.update("port", &CONFIG, move |s| s.port = p),
-            Err(e) => drop(kit::field_error(ui, &e, None)),
-            Ok(None) => {}
-        }
         let mut website = c.website;
         kit::settings_row(
             ui,

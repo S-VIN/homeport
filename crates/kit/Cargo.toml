@@ -1,6 +1,5 @@
 [package]
 name = "homeport-kit"
-version = "0.2.0"
 edition = "2024"
 publish = false
 description = "homeport design system for egui: tokens, palette, fonts, icons, widgets"

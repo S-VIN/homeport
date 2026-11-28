@@ -293,7 +293,7 @@ pub fn panel_title(ui: &mut egui::Ui, title: &str, right: impl FnOnce(&mut egui:
     ui.add_space(2.);
 }
 
-/// Panel title with an "Open <page>" button that opens `plugin`'s page (hidden on that page).
+/// Panel title with an "Open ‹page›" button that opens `plugin`'s page (hidden on that page).
 pub fn panel_title_page(
     ui: &mut egui::Ui,
     cx: &mut UiCx,

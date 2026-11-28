@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / 'dist'
 TEMPLATES = ROOT / 'scripts/packaging'
 APP_ID = 'io.github.homeport.Homeport'
-VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
+VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
 # linuxdeploy is pinned to a release; its digests come from that release's assets.
 LINUXDEPLOY = 'https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-{}.AppImage'
 LINUXDEPLOY_SHA256 = {
@@ -121,7 +121,9 @@ def linux(arch, name):
                         # TUN: the administrator prompt (pkexec) and the tunnel core run on the host.
                         '--talk-name=org.freedesktop.Flatpak',
                         # Start at login: read the entry the Background portal writes.
-                        '--filesystem=xdg-config/autostart:ro'],
+                        '--filesystem=xdg-config/autostart:ro',
+                        # Install to server: sign in with the user's own SSH keys.
+                        '--filesystem=~/.ssh:ro'],
         # Cargo already stripped debuginfo; this also avoids a host eu-strip (elfutils).
         'modules': [{'name': 'homeport', 'buildsystem': 'simple', 'build-options': {'no-debuginfo': True},
                      'build-commands': ['cp -a usr/. /app/'],

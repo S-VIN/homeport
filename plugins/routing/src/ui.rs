@@ -1,5 +1,5 @@
-//! The Routing page: the rule list with its add bar, and where everything
-//! else goes.
+//! The Routing page: the rule list with its add bar. Where everything else
+//! goes is an ordinary `*` rule; without one it goes to the connected server.
 use crate::*;
 use homeport_kernel::{
     core::Labels,
@@ -14,8 +14,7 @@ fn kind(pattern: &str) -> &'static str {
         Ok((p, _)) if p.starts_with("inbound:") => "Inbound",
         Ok((p, _)) if p.starts_with("geosite:") => "GeoSite",
         Ok((p, _)) if p.starts_with("geoip:") => "GeoIP",
-        Ok((_, Some(net))) if net.prefix_len() == net.max_prefix_len() => "IP",
-        Ok((_, Some(_))) => "Network",
+        Ok((_, Some(_))) => "IP",
         _ => "Domain",
     }
 }
@@ -29,6 +28,7 @@ choices!(
         GeoSite => "GeoSite",
         App => "App",
         Inbound => "Inbound",
+        Everything => "Everything",
     }
 );
 impl Kind {
@@ -43,6 +43,9 @@ impl Kind {
     }
     fn of(pattern: &str) -> Option<Kind> {
         let p = pattern.trim();
+        if p == "*" {
+            return Some(Kind::Everything);
+        }
         Kind::ALL
             .iter()
             .copied()
@@ -120,18 +123,21 @@ fn rule_fields(ui: &mut egui::Ui, inbounds: &[(String, String)], r: &mut Rule, w
         Kind::Inbound => {
             fields.options("inbound", &mut value, inbounds.to_vec(), "Inbound")
         }
+        // Traffic no rule above matches: nothing to type.
+        Kind::Everything => fields,
     };
     let enter = fields.choice("route", &mut r.action, Route::ALL).show(ui);
     if picked != kind {
         ui.data_mut(|d| d.insert_temp(key, picked));
         // A country or an inbound means nothing as typed text, and back.
-        let closed = |k| matches!(k, Kind::GeoIp | Kind::Inbound);
+        let closed = |k| matches!(k, Kind::GeoIp | Kind::Inbound | Kind::Everything);
         if closed(picked) || closed(kind) {
             value.clear();
         }
         kind = picked;
     }
     r.pattern = match kind {
+        Kind::Everything => "*".to_owned(),
         // Still typed: the validation names what this kind needs.
         k if value.trim().is_empty() => k.prefix().to_owned(),
         k => format!("{}{}", k.prefix(), value.trim()),
@@ -158,9 +164,18 @@ fn pattern_label(labels: &Labels, pattern: &str) -> Option<String> {
 
 pub(crate) fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
     let geo_status = (*cx.live(&GEO)).clone();
-    let n = cx.get(&RULES).len();
-    let counter = kit::count(n, "rule", "rules");
-    let has_geo = !geo_providers(cx.snapshot()).is_empty();
+    let rules = cx.get(&RULES);
+    // Where traffic no rule matches goes: the `*` rule, else the connected server.
+    let rest = (rules.iter().find(|r| r.pattern.trim() == "*")).map_or(Route::Proxy, |r| r.action);
+    let counter = format!(
+        "{} · rest → {rest}",
+        kit::count(rules.len(), "rule", "rules")
+    );
+    let providers = geo_providers(cx.snapshot());
+    let has_geo = !providers.is_empty();
+    // Lists not downloaded yet: said once above the list, not on every rule.
+    let missing =
+        (providers.iter()).any(|p| geo_status.get(&p.name).is_none_or(|g| g.updated.is_none()));
     cx.page_header(ui, &counter, |ui, cx| {
         if has_geo {
             cx.job_button(
@@ -172,6 +187,15 @@ pub(crate) fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
             );
         }
     });
+    // "Update geo data" in the header downloads them.
+    if missing {
+        kit::banner(
+            ui,
+            kit::Tone::Warning,
+            "Geo lists are not downloaded yet: their rules match nothing until then.",
+            None,
+        );
+    }
     // Listeners other plugins label (`vless` → "VLESS clients").
     let labels = cx.core().labels();
     let inbounds = labels.inbounds().to_vec();
@@ -210,28 +234,6 @@ pub(crate) fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
             "All traffic goes to the connected server until you add a rule.",
         )
         .show(ui, cx);
-    // Where the rest goes, always in sight; a `*` rule in the list says it itself.
-    if !cx.get(&RULES).iter().any(|r| r.pattern == "*") {
-        ui.add_space(kit::theme::SPACE_S);
-        kit::settings_card(ui, |ui| {
-            kit::settings_row(
-                ui,
-                "Everything else",
-                "Traffic no rule above matches",
-                |ui| {
-                    let mut action = Route::Proxy;
-                    if kit::choice(ui, "rest", &mut action, Route::ALL, 120., "") {
-                        let rule = Rule {
-                            id: Id::random(),
-                            pattern: "*".into(),
-                            action,
-                        };
-                        cx.submit("rest", Add::new(&RULES, rule));
-                    }
-                },
-            );
-        });
-    }
 }
 
 /// The line under a rule: shadowed by an earlier `*`, or how many entries
@@ -274,9 +276,7 @@ fn rule_note(
             "The list is empty. Check the name".into(),
             kit::Tone::Warning,
         ),
-        _ => (
-            "Not downloaded yet · Update geo data".into(),
-            kit::Tone::Warning,
-        ),
+        // Not downloaded yet: the banner above the list says so.
+        _ => return None,
     })
 }

@@ -123,7 +123,6 @@ impl Drop for Socket {
 }
 
 fn apply_platform(ctx: &egui::Context, p: egui::PlatformOutput) {
-    ctx.set_cursor_icon(p.cursor_icon);
     for c in p.commands {
         match c {
             egui::OutputCommand::CopyText(t) => ctx.copy_text(t),
@@ -150,6 +149,10 @@ struct Client {
     /// the area under it.
     wheel_at: Rc<Cell<Option<egui::Pos2>>>,
     pointer: Option<egui::Pos2>,
+    /// The host's cursor for what is under the pointer. egui resets the
+    /// cursor every frame, and most frames here bring nothing from the host:
+    /// set it on each one, or it flickers between the arrow and the I-beam.
+    cursor: egui::CursorIcon,
     _wheel: Option<Closure<dyn FnMut(web_sys::WheelEvent)>>,
 }
 
@@ -199,6 +202,7 @@ impl Client {
             last_theme: None,
             wheel_at,
             pointer: None,
+            cursor: egui::CursorIcon::Default,
             _wheel: listening.then_some(wheel),
         }
     }
@@ -240,6 +244,7 @@ impl eframe::App for Client {
                         file_dialog(&s.ws, dialog);
                     }
                     let platform = self.scene.apply(ctx, frame);
+                    self.cursor = platform.cursor_icon;
                     apply_platform(ctx, platform);
                     if !self.shown {
                         status(None);
@@ -247,6 +252,7 @@ impl eframe::App for Client {
                     }
                 }
             }
+            ctx.set_cursor_icon(self.cursor);
             let mut raw = ctx.input(|i| i.raw.clone());
             let open = s.inbox.borrow().open;
             // The system theme changes without an input event: forward it on its own.
