@@ -1,6 +1,10 @@
 # Per-user installer: package.py passes STAGE (the files), OUTPUT and VERSION.
 Unicode true
 !include "MUI2.nsh"
+!include "nsDialogs.nsh"
+!include "LogicLib.nsh"
+Var DeleteData
+Var DeleteDataCheckbox
 Name "homeport"
 OutFile "${OUTPUT}"
 RequestExecutionLevel user
@@ -40,9 +44,34 @@ FunctionEnd
 
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!insertmacro MUI_UNPAGE_CONFIRM
+UninstPage custom un.Confirm un.ConfirmLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Function un.onInit
+  StrCpy $DeleteData ${BST_CHECKED}
+FunctionEnd
+
+Function un.Confirm
+  !insertmacro MUI_HEADER_TEXT "Uninstall homeport" "Remove homeport from your computer."
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 30u "Homeport and its startup entry will be removed. Quit homeport before continuing."
+  Pop $0
+  ${NSD_CreateCheckbox} 0 40u 100% 12u "Delete all settings and data"
+  Pop $DeleteDataCheckbox
+  ${NSD_SetState} $DeleteDataCheckbox $DeleteData
+  ${NSD_CreateLabel} 0 60u 100% 40u "This permanently deletes the profile in $LOCALAPPDATA\homeport, including servers, subscriptions, rules and cached files. Clear the checkbox to keep it."
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function un.ConfirmLeave
+  ${NSD_GetState} $DeleteDataCheckbox $DeleteData
+FunctionEnd
 
 Section
   SetOutPath "$INSTDIR"
@@ -58,6 +87,8 @@ SectionEnd
 
 Section "Uninstall"
   Call un.CheckRunning
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "homeport"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "homeport"
   Delete "$SMPROGRAMS\homeport.lnk"
   Delete "$INSTDIR\homeport.exe"
   Delete "$INSTDIR\mihomo.exe"
@@ -69,4 +100,12 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "Software\homeport"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\homeport"
+  ${If} $DeleteData == ${BST_CHECKED}
+    ClearErrors
+    RMDir /r "$LOCALAPPDATA\homeport"
+    ${If} ${Errors}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Some Homeport data could not be deleted. Close any programs using $LOCALAPPDATA\homeport and remove that folder manually." /SD IDOK
+      SetErrorLevel 1
+    ${EndIf}
+  ${EndIf}
 SectionEnd
