@@ -511,6 +511,13 @@ pub fn render(cfg: &Config, sys: &System<'_>, listeners: &[&Listener]) -> Value 
             if let Some(via) = &p.dialer {
                 v["dialer-proxy"] = json!(via.wire());
             }
+            // mihomo leaves the ML-KEM key share out of a REALITY hello for old
+            // servers; newer Xray servers pick it and fail the check without it.
+            if let Some(Value::Object(reality)) = v.get_mut("reality-opts") {
+                reality
+                    .entry("support-x25519mlkem768")
+                    .or_insert(json!(true));
+            }
             v
         })
         .collect();
@@ -826,6 +833,42 @@ mod tests {
         assert_eq!(
             render(&select, &sys, &[])["proxy-groups"][0]["proxies"],
             json!(["a", "REJECT", "b"])
+        );
+    }
+
+    #[test]
+    fn reality_offers_the_ml_kem_key_share() {
+        let mut a = proxy("a");
+        a.options = json!({"reality-opts": {"public-key": "k"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let mut b = proxy("b");
+        b.options = json!({"reality-opts": {"public-key": "k", "support-x25519mlkem768": false}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let cfg = Config::compose([(
+            "servers",
+            Fragment {
+                proxies: vec![a, b, proxy("c")],
+                ..Default::default()
+            },
+        )])
+        .unwrap();
+        let sys = System {
+            controller: &json!({}),
+            check_ports: &[],
+            check_password: "p",
+            check_targets: &[],
+            routed_port: None,
+        };
+        let doc = render(&cfg, &sys, &[]);
+        let key = |i: usize| doc["proxies"][i]["reality-opts"]["support-x25519mlkem768"].clone();
+        // On by default, an explicit choice of the subscription stays.
+        assert_eq!(
+            (key(0), key(1), key(2)),
+            (json!(true), json!(false), Value::Null)
         );
     }
 

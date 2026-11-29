@@ -284,34 +284,32 @@ fn device_card(ui: &mut egui::Ui, cx: &mut UiCx, p: &Proxy) {
         return;
     }
     kit::settings_card(ui, |ui| {
-        if !Platform::is_flatpak() {
-            let mut on = p.system_proxy;
-            kit::settings_row(
-                ui,
-                "System proxy",
-                "Points the system proxy settings at this port; the previous settings come back when turned off. Works without a login only.",
-                |ui| {
-                    if kit::toggle_named(ui, &mut on, "", "System proxy").changed() {
-                        cx.update("system-proxy", &PROXY, move |p| p.system_proxy = on);
-                    }
-                },
-            );
-            if p.system_proxy {
-                let status = match (
-                    &*cx.live(&SYSTEM_PROXY),
-                    system_proxy_address(cx.snapshot()),
-                ) {
-                    (_, None) if !p.enabled => ("The proxy is off".into(), kit::Tone::Warning),
-                    (_, None) => (
-                        "Not set: the proxy requires a login".into(),
-                        kit::Tone::Warning,
-                    ),
-                    (Some(Err(e)), _) => (e.clone(), kit::Tone::Danger),
-                    (Some(Ok(what)), _) => (format!("Active · {what}"), kit::Tone::Neutral),
-                    (None, _) => ("Applying…".into(), kit::Tone::Neutral),
-                };
-                kit::tone_text(ui, status.0, status.1);
-            }
+        let mut on = p.system_proxy;
+        kit::settings_row(
+            ui,
+            "System proxy",
+            "Points the system proxy settings at this port; the previous settings come back when turned off. Works without a login only.",
+            |ui| {
+                if kit::toggle_named(ui, &mut on, "", "System proxy").changed() {
+                    cx.update("system-proxy", &PROXY, move |p| p.system_proxy = on);
+                }
+            },
+        );
+        if p.system_proxy {
+            let status = match (
+                &*cx.live(&SYSTEM_PROXY),
+                system_proxy_address(cx.snapshot()),
+            ) {
+                (_, None) if !p.enabled => ("The proxy is off".into(), kit::Tone::Warning),
+                (_, None) => (
+                    "Not set: the proxy requires a login".into(),
+                    kit::Tone::Warning,
+                ),
+                (Some(Err(e)), _) => (e.clone(), kit::Tone::Danger),
+                (Some(Ok(what)), _) => (format!("Active · {what}"), kit::Tone::Neutral),
+                (None, _) => ("Applying…".into(), kit::Tone::Neutral),
+            };
+            kit::tone_text(ui, status.0, status.1);
         }
         let mut tun = p.tun;
         kit::settings_row(

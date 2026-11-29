@@ -81,9 +81,9 @@ pub fn system_proxy_address(snap: &Snapshot) -> Option<std::net::SocketAddr> {
         .then(|| mihomo::local_address(p.listen.0, p.port))
 }
 
-/// System proxy integration is unavailable inside Flatpak and Docker.
+/// Docker has no desktop whose proxy settings could change.
 fn device_control() -> bool {
-    !Platform::is_flatpak() && !Platform::is_docker()
+    !Platform::is_docker()
 }
 
 /// Flatpak runs its authorized tunnel worker on the host.

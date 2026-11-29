@@ -179,6 +179,15 @@ fn exits(ui: &mut egui::Ui, cx: &mut UiCx) {
         }))
         .column(Field::text("Address", Exit::address).width(150.))
         .column(
+            Field::custom("", 30., |ui, cx, e: &Exit| {
+                if kit::icon_button(ui, Icon::Copy, "Copy link", true).clicked() {
+                    ui.ctx().copy_text(e.link.clone());
+                    cx.notify("Link copied");
+                }
+            })
+            .right(),
+        )
+        .column(
             Field::custom("", 84., |ui, cx, e: &Exit| {
                 let on = *cx.get(&ACTIVE) == Some(e.id) && !cx.get(&SETTINGS).warp_exit;
                 let (label, next) = if on {

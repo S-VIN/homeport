@@ -256,6 +256,16 @@ fn transport(p: &mut Value, stream: &Value) -> Result<()> {
     if hy {
         tls.remove("fingerprint");
     }
+    // A pinned certificate (often self-signed): with it the name is not checked.
+    if let Some(pin) = tls.remove("pinnedPeerCertSha256") {
+        let first = pin
+            .as_str()
+            .and_then(|v| v.split(',').map(str::trim).find(|s| !s.is_empty()));
+        if let Some(hash) = first {
+            p["fingerprint"] = json!(hash.replace(':', "").to_lowercase());
+            tls.remove("verifyPeerCertByName");
+        }
+    }
     // ECH: the config itself, or where to look it up (the core asks DNS then).
     // How hard to insist on the lookup has no mihomo equivalent.
     tls.remove("echForceQuery");

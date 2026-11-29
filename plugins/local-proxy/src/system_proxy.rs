@@ -30,9 +30,21 @@ struct Journal {
     entries: Vec<(String, Option<String>, Option<String>)>,
 }
 
+/// The desktop's own program: from Flatpak it runs on the host (the sandbox
+/// has a separate settings store), allowed by `org.freedesktop.Flatpak`.
+#[cfg(unix)]
+fn command(program: &str) -> Command {
+    if homeport_kernel::Platform::is_flatpak() {
+        let mut c = Command::new("flatpak-spawn");
+        c.args(["--host", program]);
+        c
+    } else {
+        Command::new(program)
+    }
+}
 #[cfg(unix)]
 fn output(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
+    let out = command(program)
         .args(args)
         .output()
         .map_err(|_| format!("Cannot run {program}."))?;
@@ -47,7 +59,7 @@ fn output(program: &str, args: &[&str]) -> Result<String, String> {
 }
 #[cfg(unix)]
 fn run(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
+    command(program)
         .args(args)
         .output()
         .is_ok_and(|o| o.status.success())
@@ -75,8 +87,8 @@ fn restore(changes: &mut Vec<Change>) -> Result<(), String> {
 /// A failed application rolls back the fields already written. `journal` is the
 /// file that survives a crash; a journal left by an earlier run is restored first.
 pub fn apply(journal: &Path, address: Option<SocketAddr>) -> Result<String, String> {
-    if homeport_kernel::Platform::is_flatpak() || homeport_kernel::Platform::is_docker() {
-        return Err("System proxy control is unavailable in Flatpak and Docker.".into());
+    if homeport_kernel::Platform::is_docker() {
+        return Err("System proxy control is unavailable in Docker.".into());
     }
     let mut changes = CHANGES.lock().map_err(|_| "System proxy lock failed.")?;
     if changes.is_empty() {

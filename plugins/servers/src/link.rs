@@ -86,6 +86,7 @@ fn link(raw: &str) -> Result<Value> {
     if let Some(v) = q.get("allowInsecure") {
         p["skip-cert-verify"] = json!(boolean(v)?);
     }
+    pin(&q, &mut p);
     if let Some(v) = q.get("alpn").and_then(Value::as_str) {
         p["alpn"] = json!(v.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>());
     }
@@ -114,6 +115,18 @@ fn link(raw: &str) -> Result<Value> {
         _ => return Err(invalid("Unsupported VLESS transport.")),
     }
     Ok(p)
+}
+
+/// `pcs`: the server's certificate by its SHA-256 (often self-signed); with it the
+/// name and issuer are not checked, so `vcn` (the name to check) is not needed.
+fn pin(q: &Map<String, Value>, p: &mut Value) {
+    let first = q
+        .get("pcs")
+        .and_then(Value::as_str)
+        .and_then(|v| v.split(',').map(str::trim).find(|s| !s.is_empty()));
+    if let Some(hash) = first {
+        p["fingerprint"] = json!(hash.replace(':', "").to_lowercase());
+    }
 }
 
 /// `trojan://password@host:port?sni=…&type=ws&path=…#name`.
@@ -146,6 +159,7 @@ fn trojan(raw: &str) -> Result<Value> {
     if let Some(v) = q.get("allowInsecure").or(q.get("insecure")) {
         p["skip-cert-verify"] = json!(boolean(v)?);
     }
+    pin(&q, &mut p);
     if let Some(v) = q.get("alpn").and_then(Value::as_str) {
         p["alpn"] = json!(v.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>());
     }
@@ -425,5 +439,15 @@ mod tests {
         }
         assert!(Proxy::from_link("ss://YWVz@1.2.3.4:8388").is_err());
         assert!(Proxy::from_link("trojan://@example.org:443").is_err());
+    }
+
+    /// A self-signed certificate pinned by its hash (`pcs`) is checked by that hash.
+    #[test]
+    fn pinned_certificate() {
+        let v = Proxy::from_link(
+            "vless://5783a3e7-e373-51cd-8642-c83782b807c5@1.2.3.4:443?security=tls&sni=www.example.org&pcs=0DAE18AB,FFEE&vcn=www.example.org#V",
+        )
+        .unwrap();
+        assert_eq!(v.options["fingerprint"], "0dae18ab");
     }
 }

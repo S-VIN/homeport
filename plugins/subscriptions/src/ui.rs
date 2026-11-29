@@ -164,12 +164,9 @@ fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
             kit::tag_dot(ui, servers::source(cx.snapshot(), s.id).hue)
                 .on_hover_text("Tag color of its servers");
         })
-        .column(
-            Field::edit("Subscription", "Subscription URL", |s: &mut Source| {
-                &mut s.url
-            })
-            .display(move |s: &Source| label(&sources, s.id).unwrap_or_else(|| s.label())),
-        )
+        .column(Field::text("Subscription", move |s: &Source| {
+            label(&sources, s.id).unwrap_or_else(|| s.label())
+        }))
         .column(
             Field::custom("Servers", 56., |ui, cx, s: &Source| {
                 if loading.contains(&s.id) {
@@ -181,6 +178,15 @@ fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
                         .filter(|x| x.source == s.id)
                         .count();
                     ui.label(n.to_string());
+                }
+            })
+            .right(),
+        )
+        .column(
+            Field::custom("", 30., |ui, cx, s: &Source| {
+                if kit::icon_button(ui, Icon::Copy, "Copy subscription", true).clicked() {
+                    ui.ctx().copy_text(s.url.clone());
+                    cx.notify("Subscription copied");
                 }
             })
             .right(),

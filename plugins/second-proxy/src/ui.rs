@@ -172,6 +172,11 @@ fn proxy_settings(ui: &mut egui::Ui, cx: &mut UiCx, s: &Settings) {
                 let url = url.trim().to_owned();
                 cx.update("subscription", &SETTINGS, move |s| s.subscription = url);
             }
+            let saved = !s.subscription.trim().is_empty();
+            if kit::icon_button(ui, Icon::Copy, "Copy subscription", saved).clicked() {
+                ui.ctx().copy_text(s.subscription.clone());
+                cx.notify("Subscription copied");
+            }
         });
     });
     if let Some(e) = error {
