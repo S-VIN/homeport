@@ -730,6 +730,27 @@ pub async fn install(cx: &Cx, server: &Server, settings: &Settings, sudo: &str) 
     result
 }
 
+/// Use the VPS's existing Compose configuration; only replace Homeport.
+pub async fn update(cx: &Cx, server: &Server, sudo: &str) -> Result<()> {
+    if !server.installed() || server.directory.is_empty() {
+        bail!("Homeport is not installed on this server.");
+    }
+    let secrets = [sudo.to_owned(), server.password.clone()];
+    let progress = Progress::new(cx, &server.host, &secrets, 3);
+    progress.step(&format!("Connecting to {}", server.host));
+    let ssh = Ssh::key(cx, server, sudo).await?;
+    let home = ssh.home().await?;
+    let body = format!(
+        "DEST={} HOME_DIR={}\n{}",
+        quote(&server.directory),
+        quote(&home),
+        include_str!("update.sh"),
+    );
+    ssh.script(&progress, "Updating Homeport", body).await?;
+    progress.done("Homeport updated");
+    Ok(())
+}
+
 pub async fn restart(cx: &Cx, server: &Server, sudo: &str) -> Result<()> {
     if !server.installed() {
         bail!("Homeport is not installed on this server.");

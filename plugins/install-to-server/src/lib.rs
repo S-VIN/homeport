@@ -180,6 +180,18 @@ impl Op for Install {
     }
 }
 
+/// Update only the Homeport image, preserving the installed stack and its data.
+pub struct Update {
+    pub id: Id,
+    pub sudo: String,
+}
+impl Op for Update {
+    type Reply = ();
+    fn job(&self) -> Option<JobSpec> {
+        Some(JobSpec::keyed(format!("update-{}", self.id), "Update Homeport").page(&PLUGIN))
+    }
+}
+
 /// Restart homeport's services on the server.
 pub struct Restart {
     pub id: Id,
@@ -259,6 +271,7 @@ fn setup(p: &mut Setup) -> Result<()> {
     p.live(&FORWARDS, HashMap::new);
     p.handle(connect);
     p.handle(install);
+    p.handle(update);
     p.handle(restart);
     p.handle(logs);
     p.handle(clean);
@@ -305,6 +318,16 @@ async fn install(cx: Cx, op: Install) -> Result<()> {
     if result.is_ok() {
         cx.spawn(Check(op.id))?;
     }
+    result
+}
+
+async fn update(cx: Cx, op: Update) -> Result<()> {
+    let server = record(&cx, op.id)?;
+    cx.failure_title(format!("Couldn't update {}", server.title()));
+    start(&cx, Some(op.id), false);
+    let result = deploy::update(&cx, &server, &op.sudo).await;
+    let result = finish(&cx, &[op.sudo, server.password.clone()], result);
+    cx.spawn(Check(op.id))?;
     result
 }
 

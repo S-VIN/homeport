@@ -284,7 +284,7 @@ fn clients(ui: &mut egui::Ui, cx: &mut UiCx, qr: &std::cell::Cell<Option<Id>>) {
                     ui,
                     "name",
                     &mut c.name,
-                    "Subscription link name, e.g. Phone",
+                    "Subscription link name, e.g. VPS Germany",
                     width,
                 );
                 kit::submitted(ui, &r) && !c.name.trim().is_empty()

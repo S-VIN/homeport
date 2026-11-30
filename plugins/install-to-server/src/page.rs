@@ -1,6 +1,7 @@
 use crate::{
     ACTIVITY, Activity, Check, Clean, Connect, FORWARDS, HEALTH, HOST_KEYS, Health, Install, LOADS,
     LOG, Load, Logs, RELEASES, ROUTES, Restart, Route, SERVERS, SUDO, Server, Status, TrustKey,
+    Update,
     deploy::{Access, Settings},
 };
 use homeport_kernel::{prelude::*, ui::Page};
@@ -20,6 +21,8 @@ pub struct ServersPage {
     error: Option<String>,
     /// The action form open on one server.
     open: Option<(Id, Form)>,
+    /// Its button was pressed while something was missing or wrong.
+    open_tried: bool,
     /// Servers checked since the page opened.
     checked: HashSet<Id>,
     /// The connect form is open while there are servers already.
@@ -30,6 +33,7 @@ pub struct ServersPage {
 
 enum Form {
     Install { settings: Settings, sudo: String },
+    Update { sudo: String },
     Restart { sudo: String },
     Logs { sudo: String },
     Clean { sudo: String },
@@ -38,6 +42,7 @@ impl Form {
     fn sudo(&mut self) -> &mut String {
         match self {
             Self::Install { sudo, .. }
+            | Self::Update { sudo }
             | Self::Restart { sudo }
             | Self::Logs { sudo }
             | Self::Clean { sudo } => sudo,
@@ -175,7 +180,7 @@ impl ServersPage {
                         "SSH password",
                         "Used once to let Homeport's own SSH key in; never saved. Leave it empty to sign in with your SSH key from ~/.ssh.",
                         &mut self.password,
-                        "Optional",
+                        "",
                     )
                 });
             });
@@ -255,7 +260,7 @@ impl ServersPage {
             status(ui, s, mine, &activity.status, health.as_ref());
             if let Some((id, form)) = &mut self.open
                 && *id == s.id
-                && action_form(ui, cx, s, form, busy)
+                && action_form(ui, cx, s, form, &mut self.open_tried, busy)
             {
                 self.open = None;
             }
@@ -377,12 +382,15 @@ impl ServersPage {
                 .on_hover_text("A newer Homeport image is published.");
             if r.clicked() {
                 match ask {
-                    true => open = Some(Some(install_form(""))),
+                    true => {
+                        open = Some(Some(Form::Update {
+                            sudo: String::new(),
+                        }))
+                    }
                     false => {
                         open = Some(None);
-                        cx.run(Install {
+                        cx.run(Update {
                             id: s.id,
-                            settings: Settings::of(s, release.as_ref()),
                             sudo: sudo.clone(),
                         });
                     }
@@ -400,6 +408,7 @@ impl ServersPage {
         }
         if let Some(form) = open {
             self.open = form.map(|form| (s.id, form));
+            self.open_tried = false;
         }
     }
 }
@@ -509,9 +518,19 @@ fn status(ui: &mut egui::Ui, s: &Server, mine: bool, now: &Status, health: Optio
 }
 
 /// The open action's settings and its confirmation; true closes it.
-fn action_form(ui: &mut egui::Ui, cx: &mut UiCx, s: &Server, form: &mut Form, busy: bool) -> bool {
+fn action_form(
+    ui: &mut egui::Ui,
+    cx: &mut UiCx,
+    s: &Server,
+    form: &mut Form,
+    tried: &mut bool,
+    busy: bool,
+) -> bool {
     let mut close = false;
     let ready = s.installed() && s.ready;
+    // Problems show once the action's button was pressed.
+    let sudo_missing = (*tried && s.sudo_password && form.sudo().is_empty())
+        .then_some("Enter the password for sudo.");
     ui.add_space(kit::theme::SPACE_M);
     ui.add_enabled_ui(!busy, |ui| {
         let problem = match form {
@@ -527,13 +546,13 @@ fn action_form(ui: &mut egui::Ui, cx: &mut UiCx, s: &Server, form: &mut Form, bu
                         |ui| drop(kit::toggle(ui, &mut o.disable_ipv6, "")),
                     );
                     if s.sudo_password {
-                        sudo_row(ui, sudo);
+                        sudo_row(ui, sudo, sudo_missing);
                     }
                 });
                 kit::disclosure(ui, ("install-to-server-more", s.id), "More settings", |ui| {
                     kit::settings_card(ui, |ui| {
                         text(ui, "Domain", "panel.<domain> and auth.<domain> must point to the VPS. Empty: an sslip.io name of its address, no setup needed.", &mut o.domain, "Automatic");
-                        text(ui, "Certificate email", "Optional; Let's Encrypt writes here before a certificate expires", &mut o.email, "you@example.com");
+                        text(ui, "Certificate email", "Let's Encrypt writes here before a certificate expires", &mut o.email, "you@example.com");
                         port(ui, "Panel port", &mut o.https_port);
                         text(ui, "Folder", "On the VPS; ~/ is the home folder of the SSH login. Installing again to it updates the installation and keeps its data.", &mut o.directory, "~/homeport");
                         text(ui, "Container image", "", &mut o.image, "");
@@ -549,12 +568,12 @@ fn action_form(ui: &mut egui::Ui, cx: &mut UiCx, s: &Server, form: &mut Form, bu
                 );
                 if s.sudo_password {
                     ui.add_space(kit::theme::SPACE_S);
-                    kit::settings_card(ui, |ui| sudo_row(ui, form.sudo()));
+                    kit::settings_card(ui, |ui| sudo_row(ui, form.sudo(), sudo_missing));
                 }
                 None
             }
-            Form::Restart { .. } | Form::Logs { .. } => {
-                kit::settings_card(ui, |ui| sudo_row(ui, form.sudo()));
+            Form::Update { .. } | Form::Restart { .. } | Form::Logs { .. } => {
+                kit::settings_card(ui, |ui| sudo_row(ui, form.sudo(), sudo_missing));
                 None
             }
         };
@@ -566,12 +585,19 @@ fn action_form(ui: &mut egui::Ui, cx: &mut UiCx, s: &Server, form: &mut Form, bu
                     kit::Button::primary("Install again").icon(Icon::Terminal)
                 }
                 Form::Install { .. } => kit::Button::primary("Install").icon(Icon::Terminal),
+                Form::Update { .. } => kit::Button::primary("Update").icon(Icon::Terminal),
                 Form::Restart { .. } => kit::Button::primary("Restart").icon(Icon::Restart),
                 Form::Logs { .. } => kit::Button::primary("Show logs").icon(Icon::Logs),
                 Form::Clean { .. } => kit::Button::danger("Clean up").icon(Icon::Broom),
             };
             let ok = problem.is_none() && !needs_sudo;
-            if button.enabled(ok && !busy).show(ui).clicked() {
+            if ok {
+                *tried = false;
+            }
+            let clicked = button.enabled(!busy).show(ui).clicked();
+            if clicked && !ok {
+                *tried = true;
+            } else if clicked {
                 let (id, sudo) = (s.id, form.sudo().clone());
                 match form {
                     Form::Install { settings, .. } => cx.run(Install {
@@ -579,6 +605,7 @@ fn action_form(ui: &mut egui::Ui, cx: &mut UiCx, s: &Server, form: &mut Form, bu
                         settings: settings.clone(),
                         sudo,
                     }),
+                    Form::Update { .. } => cx.run(Update { id, sudo }),
                     Form::Restart { .. } => cx.run(Restart { id, sudo }),
                     Form::Logs { .. } => cx.run(Logs { id, sudo }),
                     Form::Clean { .. } => cx.run(Clean { id, sudo }),
@@ -588,10 +615,10 @@ fn action_form(ui: &mut egui::Ui, cx: &mut UiCx, s: &Server, form: &mut Form, bu
             if kit::Button::ghost("Cancel").show(ui).clicked() {
                 close = true;
             }
-            if let Some(problem) = problem {
-                kit::form_error(ui, problem);
-            } else if needs_sudo {
-                kit::tone_text(ui, "Enter the password for sudo.", kit::Tone::Neutral);
+            if let Some(why) = problem.or(needs_sudo.then_some("Enter the password for sudo."))
+                && *tried
+            {
+                kit::form_error(ui, why);
             }
         });
     });
@@ -647,14 +674,16 @@ fn load_row(ui: &mut egui::Ui, load: &Load) {
     kit::property_with(ui, "Load", |ui| drop(kit::tone_text(ui, &text, tone)));
 }
 
-fn sudo_row(ui: &mut egui::Ui, sudo: &mut String) {
-    secret(
-        ui,
-        "Password for sudo",
-        "Used for this action only; never saved",
-        sudo,
-        "",
-    );
+fn sudo_row(ui: &mut egui::Ui, sudo: &mut String, error: Option<&str>) {
+    kit::invalid_scope(ui, error, |ui| {
+        secret(
+            ui,
+            "Password for sudo",
+            "Used for this action only; never saved",
+            sudo,
+            "",
+        )
+    });
 }
 
 /// What the server's last action did, in its card: the steps and the
