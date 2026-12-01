@@ -69,6 +69,30 @@ async fn invalid_imports_leave_the_running_profile_untouched() {
     host.shutdown().await;
 }
 
+#[test]
+fn clean_installations_derive_hwid_and_keep_existing_ids() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let first_id = plugin_subscriptions::device_id(first.path()).unwrap();
+    let second_id = plugin_subscriptions::device_id(second.path()).unwrap();
+    match uuid::Uuid::parse_str(&first_id).unwrap().get_version_num() {
+        5 => assert_eq!(first_id, second_id),
+        4 => assert_ne!(first_id, second_id),
+        version => panic!("unexpected HWID UUID version {version}"),
+    }
+    assert_eq!(
+        plugin_subscriptions::device_id(first.path()).unwrap(),
+        first_id
+    );
+
+    let legacy = "4ea1b6c8-361c-4612-8212-097a105672dd";
+    std::fs::write(first.path().join("device-id"), legacy).unwrap();
+    assert_eq!(
+        plugin_subscriptions::device_id(first.path()).unwrap(),
+        legacy
+    );
+}
+
 #[tokio::test]
 async fn requests_send_hwid_and_report_provider_device_limits() {
     let dir = tempfile::tempdir().unwrap();

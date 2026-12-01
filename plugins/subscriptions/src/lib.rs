@@ -391,8 +391,17 @@ pub async fn fetch_http(cx: &Cx, client: &reqwest::Client, url: &str) -> Result<
     http_get(client, url, id.as_str()).await
 }
 
-/// An installation ID, deliberately outside exported configuration so a second
-/// device never impersonates the first. Restarts and upgrades keep the same ID.
+/// Keep the namespace and name encoding stable across clean installations.
+fn derive_hwid(raw: &str) -> Option<Id> {
+    const NAMESPACE: uuid::Uuid = uuid::uuid!("df29ea4f-e7ab-4732-960d-e511b617cd0f");
+    let machine = uuid::Uuid::try_parse(raw.trim()).ok()?;
+    if machine.is_nil() || machine.is_max() {
+        return None;
+    }
+    Some(Id(NAMESPACE).child(machine.as_bytes()))
+}
+
+/// Keep the saved provider identity, including IDs created by earlier releases.
 pub fn device_id(data: &std::path::Path) -> Result<String> {
     use std::io::Write;
     let path = data.join("device-id");
@@ -401,13 +410,17 @@ pub fn device_id(data: &std::path::Path) -> Result<String> {
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'=')
     };
-    if let Ok(id) = std::fs::read_to_string(&path) {
-        if valid(id.trim()) {
-            return Ok(id.trim().to_owned());
-        }
-        bail!("The saved device ID is invalid.");
+    match std::fs::read_to_string(&path) {
+        Ok(id) if valid(id.trim()) => return Ok(id.trim().to_owned()),
+        Ok(_) => bail!("The saved device ID is invalid."),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => bail!("Cannot read the saved device ID: {e}"),
     }
-    let id = Id::random().to_string();
+    let id = machine_uid::get()
+        .ok()
+        .and_then(|raw| derive_hwid(&raw))
+        .unwrap_or_else(Id::random)
+        .to_string();
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -679,5 +692,26 @@ mod tests {
         let (text, alarming) = ui::plan(&s).unwrap();
         assert!(text.starts_with("2.9 KB of 10.0 GB · expires in"), "{text}");
         assert!(!alarming);
+    }
+
+    #[test]
+    fn machine_hwid_is_stable_across_uuid_formats() {
+        for raw in [
+            "00112233-4455-6677-8899-aabbccddeeff",
+            "00112233445566778899AABBCCDDEEFF\n",
+        ] {
+            assert_eq!(
+                derive_hwid(raw).unwrap().to_string(),
+                "59777ba5-929c-5fa9-a89e-f036f1abfcf7"
+            );
+        }
+        for raw in [
+            "",
+            "uninitialized",
+            "00000000000000000000000000000000",
+            "ffffffffffffffffffffffffffffffff",
+        ] {
+            assert!(derive_hwid(raw).is_none());
+        }
     }
 }
