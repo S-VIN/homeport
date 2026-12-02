@@ -737,6 +737,39 @@ async fn auto_select_fails_over_when_the_connected_server_dies() {
     host.shutdown().await;
 }
 
+/// Observe the destination itself: a TCP-only selected proxy must never let a
+/// UDP request fall through to DIRECT. Keep the SOCKS association alive.
+async fn udp_reaches_origin(port: u16) -> bool {
+    use tokio::net::{TcpStream, UdpSocket};
+    let origin = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let client = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut control = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0; 2];
+    control.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0; 10];
+    control.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    let relay = u16::from_be_bytes([reply[8], reply[9]]);
+    let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    packet.extend(origin.local_addr().unwrap().port().to_be_bytes());
+    packet.extend(b"route check");
+    client.send_to(&packet, ("127.0.0.1", relay)).await.unwrap();
+    let mut received = [0; 32];
+    match tokio::time::timeout(Duration::from_millis(300), origin.recv(&mut received)).await {
+        Ok(result) => {
+            assert_eq!(&received[..result.unwrap()], b"route check");
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_second_proxy_keeps_its_own_server_and_rules() {
     use plugin_second_proxy as own;
@@ -792,6 +825,112 @@ async fn the_second_proxy_keeps_its_own_server_and_rules() {
     cx.call(own::Select(Some("Own".into()))).await.unwrap();
     assert_eq!(text(port).await, "via own server");
     assert_eq!(text(inbound.port).await, "from origin");
+    assert!(udp_reaches_origin(inbound.port).await, "explicit Direct");
+    assert!(
+        !udp_reaches_origin(port).await,
+        "UDP bypassed the second proxy"
+    );
+    // Refreshing or removing a main subscription and testing a dead exit
+    // must not change the result of requests arriving on the second port.
+    let (main_upstream, _) = fixture(Arc::new(RwLock::new("via main server".into())), 200).await;
+    let (main_provider, _) = fixture(
+        Arc::new(RwLock::new(format!(
+            "proxies:\n  - {{name: Main, type: http, server: 127.0.0.1, port: {main_upstream}}}"
+        ))),
+        200,
+    )
+    .await;
+    let main_source = k
+        .cx_for("subscriptions")
+        .call(Add::new(
+            &SOURCES,
+            Source::new(format!("http://127.0.0.1:{main_provider}/main")),
+        ))
+        .await
+        .unwrap();
+    until(&k, "main subscription", |k| {
+        !k.snapshot().get(&SERVERS).is_empty()
+    })
+    .await;
+    let id = k.snapshot().get(&SERVERS)[0].id;
+    k.cx_for("servers")
+        .call(Select::manual(Some(id)))
+        .await
+        .unwrap();
+    k.cx_for("routing")
+        .call(plugin_routing::SetRoute {
+            pattern: "127.0.0.1".into(),
+            action: Route::Proxy,
+        })
+        .await
+        .unwrap();
+    assert_eq!(text(inbound.port).await, "via main server");
+    assert!(
+        !udp_reaches_origin(inbound.port).await,
+        "UDP fell through a matching Proxy rule to the later Direct rule"
+    );
+    let exit_id = k
+        .cx_for("chain-exit")
+        .call(Add::new(
+            &plugin_chain_exit::EXITS,
+            plugin_chain_exit::Exit::new(format!(
+                "vless://00000000-0000-0000-0000-000000000001@127.0.0.1:{}#Offline",
+                free_port().await
+            )),
+        ))
+        .await
+        .unwrap();
+    k.cx_for("chain-exit")
+        .call(plugin_chain_exit::Use(Some(exit_id)))
+        .await
+        .unwrap();
+    let changes = async {
+        k.cx_for("chain-exit")
+            .call(plugin_chain_exit::CheckExit)
+            .await
+            .unwrap_err();
+        let subs = k.cx_for("subscriptions");
+        let added = subs
+            .call(Add::new(
+                &SOURCES,
+                Source::new(format!("http://127.0.0.1:{main_provider}/another")),
+            ))
+            .await
+            .unwrap();
+        until(&k, "second main subscription", |k| {
+            k.snapshot().get(&SERVERS).iter().any(|s| s.source == added)
+        })
+        .await;
+        let next = k
+            .snapshot()
+            .get(&SERVERS)
+            .iter()
+            .find(|s| s.source == added)
+            .unwrap()
+            .id;
+        k.cx_for("servers")
+            .call(Select::manual(Some(next)))
+            .await
+            .unwrap();
+        assert_eq!(text(inbound.port).await, "failed");
+        subs.call(Remove::new(&SOURCES, added)).await.unwrap();
+        subs.call(Remove::new(&SOURCES, main_source)).await.unwrap();
+    };
+    let traffic = async {
+        for _ in 0..12 {
+            // Mihomo suspends new connections during a full reload. A refused
+            // request is possible; a response from the main server or origin is not.
+            let reply = text(port).await;
+            assert!(
+                matches!(reply.as_str(), "via own server" | "failed"),
+                "{reply}"
+            );
+            assert_eq!(text(inbound.port).await, "failed");
+        }
+    };
+    tokio::join!(changes, traffic);
+    assert_eq!(text(port).await, "via own server");
+    assert_eq!(text(inbound.port).await, "failed");
     // Its rules apply only to it, and the main rules not to it.
     let direct = own::Rule {
         id: Id::random(),
@@ -800,11 +939,19 @@ async fn the_second_proxy_keeps_its_own_server_and_rules() {
     };
     cx.call(Add::new(&own::RULES, direct)).await.unwrap();
     assert_eq!(text(port).await, "from origin");
-    let block = plugin_routing::SetRoute {
-        pattern: "*".into(),
-        action: Route::Block,
+    let set_main_route = |action| {
+        k.cx_for("routing").call(plugin_routing::SetRoute {
+            pattern: "127.0.0.1".into(),
+            action,
+        })
     };
-    k.cx_for("routing").call(block).await.unwrap();
+    set_main_route(Route::Direct).await.unwrap();
+    assert_eq!(
+        text(inbound.port).await,
+        "from origin",
+        "explicit Direct with a dead exit"
+    );
+    set_main_route(Route::Block).await.unwrap();
     assert_eq!(text(inbound.port).await, "failed");
     assert_eq!(text(port).await, "from origin");
     // The delay test goes through the server (the fixture refuses the probe URL).

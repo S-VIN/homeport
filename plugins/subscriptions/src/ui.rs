@@ -41,6 +41,33 @@ pub(crate) fn register(p: &mut Setup) {
     });
 }
 
+/// Choose a local subscription or single-server file and pass its text to
+/// the page that opened the dialog. Each page applies its own source rules.
+pub fn choose_source_file(
+    cx: &mut UiCx,
+    title: &'static str,
+    accept: impl FnOnce(&mut UiCx, &str) + Send + 'static,
+) {
+    cx.choose_file(
+        title,
+        &[],
+        MAX_BYTES,
+        move |cx, _, bytes| match std::str::from_utf8(&bytes) {
+            Ok(text) => {
+                let text = text.trim_start_matches('\u{feff}').trim();
+                if text.is_empty() {
+                    cx.notify_error("The selected file is empty.");
+                } else {
+                    accept(cx, text);
+                }
+            }
+            Err(_) => {
+                cx.notify_error("Choose a UTF-8 text file containing a link or configuration.")
+            }
+        },
+    );
+}
+
 /// Traffic and term of the plan, when the provider reports them.
 pub(crate) fn plan(s: &Source) -> Option<(String, bool)> {
     let traffic = match (s.used, s.total) {
@@ -160,6 +187,15 @@ fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
                 kit::submitted(ui, &r) && !s.url.trim().is_empty()
             },
         )
+        .add_action(
+            kit::IconButton::new(Icon::Import, "Import subscription file")
+                .enabled(cx.can_choose_file()),
+            |cx| {
+                choose_source_file(cx, "Import subscription file", |cx, text| {
+                    cx.run(Add::new(&SOURCES, Source::new(text)));
+                });
+            },
+        )
         .leading("", 8., |ui, cx, s: &Source| {
             kit::tag_dot(ui, servers::source(cx.snapshot(), s.id).hue)
                 .on_hover_text("Tag color of its servers");
@@ -208,7 +244,7 @@ fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
         .empty(
             Icon::Rss,
             "No subscriptions",
-            "Paste a subscription link or a vless:// link above.",
+            "Paste a link above or import a subscription file.",
         )
         .show(ui, cx);
     cx.slot(ui, &SECTIONS, &());

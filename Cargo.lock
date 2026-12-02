@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "homeport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "homeport-kernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "egui",
  "futures-util",

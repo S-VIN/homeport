@@ -134,6 +134,7 @@ pub struct ListEditor<'s, T: Record> {
     state: &'static State<Vec<T>>,
     columns: Vec<Field<'s, T>>,
     add: Option<(&'s str, Box<dyn Fn() -> T + 's>, Fields<'s, T>)>,
+    add_action: Option<(kit::IconButton<'s>, Box<dyn FnOnce(&mut UiCx) + 's>)>,
     ordered: bool,
     empty: Option<(Icon, &'s str, &'s str)>,
     subtitle: Option<Subtitle<'s, T>>,
@@ -148,6 +149,7 @@ impl<'s, T: Record> ListEditor<'s, T> {
             state,
             columns: Vec::new(),
             add: None,
+            add_action: None,
             ordered: true,
             empty: None,
             subtitle: None,
@@ -175,6 +177,15 @@ impl<'s, T: Record> ListEditor<'s, T> {
         fields: impl FnMut(&mut Ui, &mut T, f32) -> bool + 's,
     ) -> Self {
         self.add = Some((label, Box::new(new), Box::new(fields)));
+        self
+    }
+    /// Place one compact action beside Add, including on phone layouts.
+    pub fn add_action(
+        mut self,
+        button: kit::IconButton<'s>,
+        run: impl FnOnce(&mut UiCx) + 's,
+    ) -> Self {
+        self.add_action = Some((button, Box::new(run)));
         self
     }
     /// Hide the reorder arrows (order still persists).
@@ -281,9 +292,13 @@ impl<'s, T: Record> ListEditor<'s, T> {
         }
         let error = ui.data(|d| d.get_temp::<String>(error_id));
         let before = draft.clone();
-        let add = kit::add_bar(ui, label, !cx.pending(key), |ui, width| {
+        let (button, run) = self.add_action.take().unzip();
+        let (add, secondary) = kit::add_bar(ui, label, !cx.pending(key), button, |ui, width| {
             kit::invalid_scope(ui, error.as_deref(), |ui| fields(ui, &mut draft, width))
         });
+        if let Some(run) = run.filter(|_| secondary) {
+            run(cx);
+        }
         // The error is about what was submitted: editing the draft clears it.
         if add || draft != before {
             ui.data_mut(|d| d.remove::<String>(error_id));
@@ -294,9 +309,10 @@ impl<'s, T: Record> ListEditor<'s, T> {
         ui.data_mut(|d| d.insert_temp(draft_id, draft));
     }
 
-    /// Column widths for rows `width` wide.
-    /// Narrow rows put the fixed-width columns on a second line, so the main
-    /// column keeps at least `MIN_FILL`: plugins don't plan for screen sizes.
+    /// Column widths for rows `width` wide. Text columns of fixed width give
+    /// up to half of it first; narrower rows put the fixed-width columns on a
+    /// second line, so the main column keeps at least `MIN_FILL`: plugins
+    /// don't plan for screen sizes.
     fn layout(&self, width: f32, phone: bool) -> Layout {
         const MIN_FILL: f32 = 160.;
         let gap = theme::HORIZONTAL_GAP;
@@ -312,21 +328,56 @@ impl<'s, T: Record> ListEditor<'s, T> {
             .filter_map(|c| c.width)
             .map(|w| w + gap)
             .sum();
+        // Truncated text reads fine narrower; widgets and buttons do not.
+        let text = |c: &Field<'_, T>| matches!(c.kind, Kind::Text { .. } | Kind::Edit { .. });
+        let elastic: f32 = (self.columns.iter())
+            .filter(|c| text(c))
+            .filter_map(|c| c.width)
+            .sum();
+        let widths = |fill: f32, extra: f32| -> Vec<f32> {
+            let k = if elastic > 0. {
+                1. + extra / elastic
+            } else {
+                1.
+            };
+            (self.columns.iter())
+                .map(|c| match c.width {
+                    None => fill,
+                    Some(w) if text(c) => w * k,
+                    Some(w) => w,
+                })
+                .collect()
+        };
         let leading = self.leading_width();
         let avail = width - leading - self.actions_width(phone) - gap;
-        if fixed > 0. && avail - fixed < MIN_FILL * fills {
-            // The second line starts under the main column and has no actions.
-            Layout {
-                stacked: true,
-                scale: ((width - leading) / fixed).min(1.),
-                fill: (avail / fills).max(40.),
-            }
-        } else {
-            Layout {
+        let short = MIN_FILL * fills - (avail - fixed);
+        if fixed == 0. || short <= 0. {
+            return Layout {
                 stacked: false,
-                scale: 1.,
-                fill: ((avail - fixed) / fills).max(40.),
+                widths: widths(((avail - fixed) / fills).max(40.), 0.),
+            };
+        }
+        if short <= elastic / 2. {
+            return Layout {
+                stacked: false,
+                widths: widths(MIN_FILL, -short),
+            };
+        }
+        // The second line spans the row under the marker and has no actions:
+        // text columns take the room left, all shrink when there is none.
+        let room = width - leading - fixed;
+        let mut widths = widths((avail / fills).max(40.), room.max(0.));
+        if room < 0. {
+            let scale = (width - leading) / fixed;
+            for (w, c) in widths.iter_mut().zip(&self.columns) {
+                if c.width.is_some() {
+                    *w *= scale;
+                }
             }
+        }
+        Layout {
+            stacked: true,
+            widths,
         }
     }
     fn leading_width(&self) -> f32 {
@@ -399,8 +450,10 @@ impl<'s, T: Record> ListEditor<'s, T> {
                 // Like a row's marker and the gap after it (`add_space` adds no gap).
                 _ => ui.add_space(self.leading_width()),
             }
-            for c in self.columns.iter().filter(|c| layout.on(c, Line::Main)) {
-                let width = layout.width(c);
+            for (i, c) in
+                (self.columns.iter().enumerate()).filter(|(_, c)| layout.on(c, Line::Main))
+            {
+                let width = layout.width(i);
                 if c.right {
                     kit::cell_right(ui, width, |ui| kit::caption(ui, c.title));
                 } else {
@@ -516,8 +569,9 @@ impl<'s, T: Record> ListEditor<'s, T> {
                         let below: f32 = self
                             .columns
                             .iter()
-                            .filter(|c| layout.on(c, Line::Below))
-                            .map(|c| layout.width(c) + theme::HORIZONTAL_GAP)
+                            .enumerate()
+                            .filter(|(_, c)| layout.on(c, Line::Below))
+                            .map(|(i, _)| layout.width(i) + theme::HORIZONTAL_GAP)
                             .sum();
                         kit::row_line(ui, theme::CONTROL, |ui| {
                             ui.add_space((ui.available_width() - below).max(self.leading_width()));
@@ -582,13 +636,13 @@ impl<'s, T: Record> ListEditor<'s, T> {
         let Some((text, _)) = row.subtitle.as_ref().filter(|_| !row.editing) else {
             return 0;
         };
-        let long = |c: &Field<'_, T>| {
+        let long = || {
             let font = egui::FontId::proportional(theme::SMALL);
             let galley =
                 ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font, egui::Color32::WHITE));
-            galley.size().x > layout.width(c)
+            galley.size().x > layout.width(0)
         };
-        if kit::phone(ui) && self.columns.first().is_some_and(long) {
+        if kit::phone(ui) && !self.columns.is_empty() && long() {
             2
         } else {
             1
@@ -635,7 +689,7 @@ impl<'s, T: Record> ListEditor<'s, T> {
             .enumerate()
             .filter(|(_, c)| layout.on(c, line))
         {
-            let width = layout.width(c);
+            let width = layout.width(ci);
             // The subtitle lives under the first column's text.
             let text_cell = |ui: &mut Ui, draw: &dyn Fn(&mut Ui)| match &row.subtitle {
                 Some((text, tone)) if ci == 0 && lines > 0 => {
@@ -750,8 +804,8 @@ struct RowView<'a, T> {
 struct Layout {
     /// Too narrow for one line: fixed-width columns move below.
     stacked: bool,
-    scale: f32,
-    fill: f32,
+    /// One per column.
+    widths: Vec<f32>,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Line {
@@ -763,8 +817,8 @@ impl Layout {
         let below = self.stacked && c.width.is_some();
         below == (line == Line::Below)
     }
-    fn width<T>(&self, c: &Field<'_, T>) -> f32 {
-        c.width.map_or(self.fill, |w| w * self.scale)
+    fn width(&self, column: usize) -> f32 {
+        self.widths[column]
     }
 }
 

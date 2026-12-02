@@ -51,53 +51,65 @@ pub fn page_header(ui: &mut Ui, title: &str, counter: &str, actions: impl FnOnce
     ui.add_space(theme::SPACE_S);
 }
 
-/// Inputs and an "Add" button in one row above a list. `fields` gets the width
-/// left for inputs and returns true on Enter. Returns true when the user adds.
-/// While not `enabled` (an add is saving) only the button is off: the fields
-/// keep focus, so a rejected entry can be corrected at once.
+/// Inputs followed by Add and an optional compact action. On phones the
+/// actions share a row below the inputs. Returns (add, secondary action).
 pub fn add_bar(
     ui: &mut Ui,
     label: &str,
     enabled: bool,
+    action: Option<IconButton<'_>>,
     fields: impl FnOnce(&mut Ui, f32) -> bool,
-) -> bool {
-    // A phone stacks the fields: a full-width button goes under them.
+) -> (bool, bool) {
     let phone = phone(ui);
-    let mut add = false;
+    let extra = if action.is_some() {
+        CONTROL + theme::HORIZONTAL_GAP
+    } else {
+        0.
+    };
+    let width = ui.available_width();
+    let button = if phone { width - extra } else { 64. };
+    let field_width = if phone {
+        width
+    } else {
+        width - button - extra - theme::HORIZONTAL_GAP
+    };
     let bar = |ui: &mut Ui| {
-        let button = if phone { ui.available_width() } else { 64. };
-        let width = if phone {
-            ui.available_width()
-        } else {
-            ui.available_width() - button - theme::HORIZONTAL_GAP
-        };
-        // The field being typed in: Enter gives up focus, the next entry wants it.
         let typing = ui.scope_id().with("add-bar-focus");
-        let enter = fields(ui, width);
+        let enter = fields(ui, field_width);
         if let Some(f) = ui.memory(|m| m.focused()) {
             ui.data_mut(|d| d.insert_temp(typing, f));
         }
-        let response = Button::primary("Add")
-            .icon(Icon::Add)
-            .width(button)
-            .enabled(enabled)
-            .show(ui);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-        add = enabled && (enter || response.clicked());
+        let buttons = |ui: &mut Ui| {
+            let response = Button::primary("Add")
+                .icon(Icon::Add)
+                .width(button)
+                .enabled(enabled)
+                .show(ui);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+            let secondary = action.is_some_and(|a| a.show(ui).clicked());
+            (enabled && (enter || response.clicked()), secondary)
+        };
+        let result = if phone {
+            ui.horizontal(buttons).inner
+        } else {
+            buttons(ui)
+        };
         if enter && let Some(f) = ui.data(|d| d.get_temp::<egui::Id>(typing)) {
             ui.memory_mut(|m| m.request_focus(f));
         }
+        result
     };
-    if phone {
+    let result = if phone {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = theme::SPACE_S;
             bar(ui)
-        });
+        })
+        .inner
     } else {
-        ui.horizontal(bar);
-    }
+        ui.horizontal(bar).inner
+    };
     ui.add_space(theme::SPACE_M);
-    add
+    result
 }
 
 fn card_frame(ui: &Ui, margin: f32) -> egui::Frame {

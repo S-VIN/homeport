@@ -162,6 +162,9 @@ impl Ui {
             .text(label)
             .unwrap_or_else(|| panic!("missing {label} at {:?}", self.size))
             .center();
+        self.click_at(pos);
+    }
+    fn click_at(&mut self, pos: egui::Pos2) {
         for pressed in [true, false] {
             self.frame(vec![
                 Event::PointerMoved(pos),
@@ -282,6 +285,62 @@ impl Ui {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn subscription_file_uses_the_requesting_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::start_enabled(homeport::catalog(), dir.path())
+        .await
+        .unwrap();
+    let mut ui = Ui::new(host.clone(), [375., 540.], false);
+    ui.settle();
+    ui.navigate("Subscriptions");
+    let import = egui::pos2(ui.size.x - 23., ui.text("Add").unwrap().center().y);
+    ui.click_at(import);
+    assert!(matches!(
+        ui.session.take_file_action(),
+        Some(homeport_kernel::ui::FileAction::Open {
+            max_bytes: plugin_subscriptions::MAX_BYTES,
+            ..
+        })
+    ));
+    ui.session.file_finished(Ok(None));
+    ui.settle();
+    ui.click_at(import);
+    assert!(ui.session.take_file_action().is_some());
+    let link = "vless://00000000-0000-0000-0000-000000000001@example.org:443?security=tls#FromFile";
+    let selected = Some(("server.txt".to_owned(), link.as_bytes().to_vec()));
+    let mut other = Ui::new(host.clone(), [480., 540.], true);
+    other.settle();
+    other.session.file_finished(Ok(selected.clone()));
+    assert!(
+        host.kernel()
+            .snapshot()
+            .get(&plugin_subscriptions::SOURCES)
+            .is_empty()
+    );
+    ui.session.file_finished(Ok(selected));
+    host.kernel().idle().await;
+    assert_eq!(
+        host.kernel().snapshot().get(&plugin_subscriptions::SOURCES)[0].url,
+        link
+    );
+    for page in ["Second proxy", "Chain exit"] {
+        ui.navigate(page);
+        ui.settle();
+        ui.click("\u{e20c}"); // Import icon, also reachable on phone layouts.
+        assert!(ui.session.take_file_action().is_some(), "{page}");
+        let bytes = format!("\u{feff}{link}\r\n").into_bytes();
+        ui.session
+            .file_finished(Ok(Some(("server.txt".to_owned(), bytes))));
+        host.kernel().idle().await;
+    }
+    let snap = host.kernel().snapshot();
+    assert_eq!(snap.get(&plugin_second_proxy::SETTINGS).subscription, link);
+    assert_eq!(snap.get(&plugin_chain_exit::EXITS)[0].link, link);
+    assert_eq!(snap.get(&plugin_subscriptions::SOURCES).len(), 1);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn shell_navigation_connections_and_configuration_fit_supported_sizes() {
     let dir = tempfile::tempdir().unwrap();
     let host = Host::start_enabled(homeport::catalog(), dir.path())
@@ -391,6 +450,8 @@ async fn shell_navigation_connections_and_configuration_fit_supported_sizes() {
             assert!(ui.text("Restart now").is_some());
             host.kernel().set_plugin("logs", true).unwrap();
             ui.navigate("Settings");
+            ui.click("Import…");
+            assert!(ui.session.take_file_action().is_some());
             ui.session.file_finished(Ok(Some((
                 "my-config.sqlite3".into(),
                 host.export_configuration().unwrap(),

@@ -63,10 +63,26 @@ pub(crate) struct PanelAnchor {
     pub rect: egui::Rect,
 }
 
+pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
+
+/// A session request executed by the frontend on the user's device.
+#[derive(Clone, Copy)]
+pub enum FileAction {
+    Export,
+    Open {
+        title: &'static str,
+        extensions: &'static [&'static str],
+        max_bytes: usize,
+    },
+}
+
+type FileHandler = Box<dyn FnOnce(&mut UiCx, String, Vec<u8>) + Send>;
+
 /// Per window / browser tab state owned by the shell.
 pub(crate) struct SessionState {
     pub ctx: egui::Context,
-    pub file_action: Option<crate::configuration::FileAction>,
+    pub file_action: Option<FileAction>,
+    pub file_handler: Option<(Option<usize>, FileHandler)>,
     pub can_exit: bool,
     pub exit_requested: bool,
     pub file_busy: bool,
@@ -100,6 +116,7 @@ impl SessionState {
         Self {
             ctx,
             file_action: None,
+            file_handler: None,
             can_exit: false,
             exit_requested: false,
             file_busy: false,
@@ -171,6 +188,33 @@ impl<'a> UiCx<'a> {
         self.plugin = prev;
         r
     }
+    /// Whether this window or tab can start another file dialog.
+    pub fn can_choose_file(&self) -> bool {
+        !self.s.file_busy
+    }
+
+    /// Open a local file on the user's device. Extensions (without dots) are a
+    /// picker hint; an empty slice allows any type. The limit is capped at 32 MiB.
+    /// On success the calling plugin receives the filename and bytes once.
+    /// Cancellation is silent; the shell reports read errors.
+    pub fn choose_file(
+        &mut self,
+        title: &'static str,
+        extensions: &'static [&'static str],
+        max_bytes: usize,
+        selected: impl FnOnce(&mut UiCx, String, Vec<u8>) + Send + 'static,
+    ) {
+        if self.can_choose_file() {
+            self.s.file_busy = true;
+            self.s.file_handler = Some((self.plugin, Box::new(selected)));
+            self.s.file_action = Some(FileAction::Open {
+                title,
+                extensions,
+                max_bytes: max_bytes.min(MAX_FILE_BYTES),
+            });
+        }
+    }
+
     pub fn snapshot(&self) -> &Snapshot {
         &self.snap
     }

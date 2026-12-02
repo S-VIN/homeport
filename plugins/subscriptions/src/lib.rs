@@ -21,6 +21,7 @@ use std::io::Read;
 
 pub mod formats;
 mod ui;
+pub use ui::choose_source_file;
 
 pub static PLUGIN: Plugin = Plugin {
     id: "subscriptions",

@@ -235,7 +235,13 @@ pub fn parse(body: &str, name: Option<&str>) -> Result<Proxy> {
         ("PersistentKeepalive", "persistent-keepalive", &peer),
     ] {
         if let Some(v) = text(map, from) {
-            p[to] = json!(int(from, &v)?);
+            // AmneziaWG 3 allows a keepalive range (`25-35`); mihomo takes one
+            // number, and the lower bound keeps the peer alive within the range.
+            let v = match v.split_once('-') {
+                Some((low, _)) if to == "persistent-keepalive" => low.trim(),
+                _ => v.as_str(),
+            };
+            p[to] = json!(int(from, v)?);
         }
     }
     let mut amnezia = Map::new();
@@ -341,6 +347,10 @@ PersistentKeepalive = 25
         let awg = &parse(&v3, None).unwrap().options["amnezia-wg-option"];
         assert_eq!(awg["version"], 3);
         assert_eq!(awg["random-trailers"], true);
+        let ranged = AWG.replace("Endpoint", "PersistentKeepalive = 25-35\nEndpoint");
+        let p = parse(&ranged.replace('\n', " "), None).unwrap();
+        assert_eq!(p.options["persistent-keepalive"], 25);
+        assert!(parse(&AWG.replace("[Peer]", "MTU = 1280-1420\n[Peer]"), None).is_err());
         assert!(parse(&AWG.replace("Endpoint", "# Endpoint"), None).is_err());
     }
 }

@@ -3,14 +3,8 @@
 use crate::{Error, Host, Kernel, Plugin, Result, store::Store};
 use std::{io::Write, path::Path, sync::Arc};
 
-pub const MAX_BYTES: usize = 32 * 1024 * 1024;
+use crate::ui::MAX_FILE_BYTES;
 pub const FILE_NAME: &str = "homeport-config.sqlite3";
-
-#[derive(Clone, Copy)]
-pub enum FileAction {
-    Export,
-    Import,
-}
 
 pub struct Import {
     pub name: String,
@@ -46,7 +40,7 @@ impl Host {
         let dir = tempfile::tempdir().map_err(io)?;
         let path = dir.path().join(FILE_NAME);
         self.store.backup_to(&path)?;
-        if std::fs::metadata(&path).map_err(io)?.len() > MAX_BYTES as u64 {
+        if std::fs::metadata(&path).map_err(io)?.len() > MAX_FILE_BYTES as u64 {
             crate::bail!("Configuration exceeds the 32 MiB file limit.");
         }
         std::fs::read(path).map_err(io)
@@ -54,7 +48,7 @@ impl Host {
 
     /// Validate before showing the replacement confirmation. Never touches the live database.
     pub fn prepare_import(&self, name: String, bytes: &[u8]) -> Result<Arc<Import>> {
-        if bytes.len() > MAX_BYTES {
+        if bytes.len() > MAX_FILE_BYTES {
             crate::bail!("Configuration exceeds the 32 MiB file limit.");
         }
         if !bytes.starts_with(b"SQLite format 3\0") {

@@ -93,7 +93,7 @@ pub(super) fn settings(ui: &mut egui::Ui, cx: &mut UiCx) {
 
 /// Explicit portable configuration import and export; no hidden backup schedule.
 pub(super) fn configuration(ui: &mut egui::Ui, cx: &mut UiCx) {
-    use crate::configuration::FileAction;
+    use crate::ui::FileAction;
     kit::page_header(ui, "Settings", "", |ui| {
         if kit::Button::secondary("Import…")
             .icon(Icon::Import)
@@ -101,7 +101,11 @@ pub(super) fn configuration(ui: &mut egui::Ui, cx: &mut UiCx) {
             .show(ui)
             .clicked()
         {
-            cx.s.file_action = Some(FileAction::Import);
+            cx.s.file_action = Some(FileAction::Open {
+                title: "Import configuration",
+                extensions: &["sqlite3"],
+                max_bytes: crate::ui::MAX_FILE_BYTES,
+            });
             cx.s.file_busy = true;
         }
         if kit::Button::secondary("Export…")

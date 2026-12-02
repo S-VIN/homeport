@@ -300,6 +300,7 @@ impl Host {
             state: None,
             ctx: ctx.clone(),
             warm: false,
+            active_file: None,
             can_exit: false,
         }
     }
@@ -313,6 +314,7 @@ pub struct Session {
     state: Option<SessionState>,
     ctx: egui::Context,
     warm: bool,
+    active_file: Option<(u64, crate::ui::FileAction)>,
     can_exit: bool,
 }
 impl Session {
@@ -423,13 +425,50 @@ impl Session {
             .is_some_and(|state| std::mem::take(&mut state.exit_requested))
     }
     /// Consumed by the native or browser frontend to open its own file dialog.
-    pub fn take_file_action(&mut self) -> Option<crate::configuration::FileAction> {
-        self.state.as_mut().and_then(|s| s.file_action.take())
+    pub fn take_file_action(&mut self) -> Option<crate::ui::FileAction> {
+        if self.active_file.is_some() {
+            return None;
+        }
+        let action = self.state.as_mut()?.file_action.take()?;
+        self.active_file = Some((self.epoch, action));
+        Some(action)
     }
     pub fn file_finished(&mut self, file: Result<Option<(String, Vec<u8>)>>) {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        let Some((epoch, action)) = self.active_file.take() else {
+            return;
+        };
+        if epoch != self.epoch || epoch != self.host.epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        let file = file.and_then(|selected| match (&action, &selected) {
+            (crate::ui::FileAction::Open { max_bytes, .. }, Some((_, bytes)))
+                if bytes.len() > *max_bytes =>
+            {
+                Err(crate::Error::msg(format!(
+                    "Choose a file up to {}.",
+                    crate::kit::bytes(*max_bytes as u64)
+                )))
+            }
+            (crate::ui::FileAction::Export, Some(_)) => {
+                Err(crate::Error::msg("Unexpected file during export."))
+            }
+            _ => Ok(selected),
+        });
+        if let Some((plugin, handler)) = state.file_handler.take() {
+            state.file_busy = false;
+            if let Some(k) = self.host.try_kernel() {
+                crate::ui::UiCx::new(&k, state).scoped(plugin, |cx| match file {
+                    Ok(Some((name, bytes))) => handler(cx, name, bytes),
+                    Ok(None) => (),
+                    Err(e) => cx.notify_error(&e.message),
+                });
+            }
+            self.ctx.request_repaint();
+            return;
+        }
         match file {
             Ok(Some((name, bytes))) => {
                 // Loading a large file takes a moment: validate it off the UI thread.

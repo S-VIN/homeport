@@ -5,7 +5,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
     path::{Path, PathBuf},
@@ -787,6 +787,7 @@ impl Mihomo {
                     .unwrap_or_else(|| "Listener is not running.".into());
                 report.listener_errors.insert(l.name.clone(), e);
             }
+            self.retire_changed_routes(cfg).await?;
             self.applied = Some((cfg.clone(), listeners));
             return Ok(report);
         }
@@ -869,8 +870,36 @@ impl Mihomo {
             let refs: Vec<&Listener> = active.iter().collect();
             self.put_config(cfg, &refs).await?;
         }
+        self.retire_changed_routes(cfg).await?;
         self.applied = Some((cfg.clone(), active));
         Ok(report)
+    }
+    /// Established TCP streams and UDP associations keep their original
+    /// outbound across a reload. Retire affected routes before acknowledging
+    /// the change, leaving listeners with independent rules alone.
+    async fn retire_changed_routes(&self, cfg: &Config) -> Result<()> {
+        let Some((old, _)) = &self.applied else {
+            return Ok(());
+        };
+        let changed = changed_outbounds(old, cfg);
+        if changed.is_empty() && old.rules == cfg.rules && old.listener_rules == cfg.listener_rules
+        {
+            return Ok(());
+        }
+        for conn in self.ctl.connections().await?.connections {
+            let inbound = &conn.metadata.inbound_name;
+            let rules_changed = !inbound.starts_with("checks-")
+                && rules_for(old, inbound) != rules_for(cfg, inbound);
+            if rules_changed
+                || conn
+                    .chains
+                    .iter()
+                    .any(|name| changed.contains(name.as_str()))
+            {
+                self.ctl.close_connection(&conn.id).await?;
+            }
+        }
+        Ok(())
     }
     async fn put_config(&self, cfg: &Config, listeners: &[&Listener]) -> Result<()> {
         let doc = config::render(
@@ -906,6 +935,63 @@ impl Mihomo {
         }
         Ok(())
     }
+}
+
+fn rules_for<'a>(cfg: &'a Config, inbound: &str) -> &'a [config::Rule] {
+    cfg.listener_rules
+        .iter()
+        .find(|(name, _)| name == inbound)
+        .map_or(&cfg.rules, |(_, rules)| rules)
+}
+
+/// The controller lists outbound names for open connections. A dialer can
+/// itself be a group or another proxy, so propagate changes up the old route.
+fn changed_outbounds<'a>(old: &'a Config, new: &Config) -> HashSet<&'a str> {
+    let proxies: HashMap<_, _> = new.proxies.iter().map(|p| (&p.name, p)).collect();
+    let groups: HashMap<_, _> = new.groups.iter().map(|g| (&g.name, g)).collect();
+    let mut changed = HashSet::new();
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut depends = |parent: &'a str, target: &'a Target| {
+        if let Target::Proxy(name) | Target::Group(name) = target {
+            parents.entry(name.as_str()).or_default().push(parent);
+        }
+    };
+    for p in &old.proxies {
+        if proxies.get(&p.name).copied() != Some(p) {
+            changed.insert(p.name.as_str());
+        }
+        if let Some(target) = &p.dialer {
+            depends(&p.name, target);
+        }
+    }
+    for g in &old.groups {
+        let select = g.kind == config::GroupKind::Select;
+        if groups.get(&g.name).is_none_or(|next| {
+            g.kind != next.kind
+                || g.selected != next.selected
+                || (!select && g.members != next.members)
+        }) {
+            changed.insert(g.name.as_str());
+        }
+        if select {
+            if let Some(t) = &g.selected {
+                depends(&g.name, t);
+            }
+        } else {
+            for t in &g.members {
+                depends(&g.name, t);
+            }
+        }
+    }
+    let mut pending: Vec<_> = changed.iter().copied().collect();
+    while let Some(name) = pending.pop() {
+        for parent in parents.remove(name).unwrap_or_default() {
+            if changed.insert(parent) {
+                pending.push(parent);
+            }
+        }
+    }
+    changed
 }
 
 async fn handshake(l: &Listener) -> Result<()> {

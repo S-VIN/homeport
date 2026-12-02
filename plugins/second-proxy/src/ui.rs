@@ -162,7 +162,13 @@ fn proxy_settings(ui: &mut egui::Ui, cx: &mut UiCx, s: &Settings) {
             copy_button(ui, cx, s);
         });
         kit::settings_row(ui, "Subscription", "", |ui| {
-            if let Some(url) = kit::field(
+            if s.subscription.contains('\n') {
+                // A file's contents do not fit a one-line field.
+                kit::hint(ui, "Imported file");
+                if kit::icon_button(ui, Icon::Close, "Remove subscription", true).clicked() {
+                    cx.update("subscription", &SETTINGS, |s| s.subscription.clear());
+                }
+            } else if let Some(url) = kit::field(
                 ui,
                 "subscription",
                 &s.subscription,
@@ -171,6 +177,21 @@ fn proxy_settings(ui: &mut egui::Ui, cx: &mut UiCx, s: &Settings) {
             ) {
                 let url = url.trim().to_owned();
                 cx.update("subscription", &SETTINGS, move |s| s.subscription = url);
+            }
+            if kit::icon_button(
+                ui,
+                Icon::Import,
+                "Import subscription file",
+                cx.can_choose_file(),
+            )
+            .clicked()
+            {
+                subscriptions::choose_source_file(cx, "Import subscription file", |cx, text| {
+                    let subscription = text.to_owned();
+                    cx.update("subscription", &SETTINGS, move |s| {
+                        s.subscription = subscription
+                    });
+                });
             }
             let saved = !s.subscription.trim().is_empty();
             if kit::icon_button(ui, Icon::Copy, "Copy subscription", saved).clicked() {
@@ -199,7 +220,7 @@ fn servers_list(
                 ui,
                 ICON,
                 "No servers yet",
-                "Paste a subscription link above.",
+                "Paste a subscription link above or import a subscription file.",
             );
             return;
         }

@@ -101,15 +101,54 @@ async fn connect_proxy() -> (u16, Arc<AtomicUsize>) {
     (port, tunnels)
 }
 
+/// Keep one application tunnel busy across a route change. A second write
+/// would reach the old destination if mihomo kept its original outbound.
+async fn open_echo_tunnel(port: u16) -> TcpStream {
+    let echo = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let target = echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = echo.accept().await.unwrap();
+        let (mut reader, mut writer) = stream.split();
+        let _ = tokio::io::copy(&mut reader, &mut writer).await;
+    });
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    socket
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        header.push(socket.read_u8().await.unwrap());
+    }
+    assert!(header.starts_with(b"HTTP/1.1 200"));
+    socket.write_u8(1).await.unwrap();
+    assert_eq!(socket.read_u8().await.unwrap(), 1);
+    socket
+}
+
+async fn assert_tunnel_closed(mut socket: TcpStream) {
+    if socket.write_u8(2).await.is_ok() {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), socket.read_u8())
+                .await
+                .unwrap()
+                .is_err(),
+            "traffic continued over an obsolete tunnel"
+        );
+    }
+}
+
 /// Host with the default listener moved to a free port (tests run in parallel).
 async fn start(dir: &std::path::Path, enable: &[&str]) -> (Arc<Host>, Proxy) {
-    let host = Host::start_enabled(homeport::catalog(), dir).await.unwrap();
-    if !enable.is_empty() {
-        for id in enable {
-            host.kernel().set_plugin(id, true).unwrap();
-        }
-        host.restart().await;
-    }
+    let plugins = homeport::catalog()
+        .into_iter()
+        .filter(|p| {
+            p.required
+                || ["local-proxy", "chain-exit", "dns", "url-tests"].contains(&p.id)
+                || enable.contains(&p.id)
+        })
+        .collect();
+    let host = Host::start_enabled(plugins, dir).await.unwrap();
     let k = host.kernel();
     let mut inbound = (*k.snapshot().get(&PROXY)).clone();
     inbound.port = free_port().await;
@@ -238,12 +277,26 @@ async fn chain_exit_chains_after_the_selected_server_and_fails_closed() {
     let (node_dir, client_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (node, link, _) = node(node_dir.path()).await;
     let (entry, tunnels) = connect_proxy().await;
+    let (other, other_tunnels) = connect_proxy().await;
+    node.kernel()
+        .cx_for("dns")
+        .call(Add::new(
+            &plugin_dns::HOSTS,
+            plugin_dns::Host {
+                id: Id::random(),
+                domain: "origin.exit.test".into(),
+                ip: "127.0.0.1".into(),
+            },
+        ))
+        .await
+        .unwrap();
 
     let (client, inbound) = start(client_dir.path(), &[]).await;
     let k = client.kernel();
     // The entry: an ordinary server from a subscription.
-    let body =
-        format!("proxies:\n  - {{name: Entry, type: http, server: 127.0.0.1, port: {entry}}}");
+    let body = format!(
+        "proxies:\n  - {{name: Entry, type: http, server: 127.0.0.1, port: {entry}}}\n  - {{name: Other, type: http, server: 127.0.0.1, port: {other}}}"
+    );
     let provider = {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -281,16 +334,19 @@ async fn chain_exit_chains_after_the_selected_server_and_fails_closed() {
         .await
         .unwrap();
 
+    let before_exit = open_echo_tunnel(inbound.port).await;
+    let before = tunnels.load(Ordering::SeqCst);
     // The exit: the node's link, added on the Exit server page.
     k.cx_for("chain-exit")
         .call(Add::new(&exit::EXITS, exit::Exit::new(link)))
         .await
         .unwrap();
     until(&k, "exit in use", |k| exit::active(&k.snapshot()).is_some()).await;
+    k.idle().await;
+    assert_tunnel_closed(before_exit).await;
     let target = origin("from origin").await;
-    let before = tunnels.load(Ordering::SeqCst);
     let body = via(inbound.port)
-        .get(format!("http://127.0.0.1:{target}/"))
+        .get(format!("http://origin.exit.test:{target}/"))
         .send()
         .await
         .unwrap()
@@ -302,14 +358,51 @@ async fn chain_exit_chains_after_the_selected_server_and_fails_closed() {
         tunnels.load(Ordering::SeqCst) > before,
         "the exit was dialed through the entry"
     );
+    // Keep this test local. Remote probe availability is independent of routing.
+    k.cx_for("url-tests")
+        .call(Add::new(
+            &plugin_url_tests::TESTS,
+            plugin_url_tests::Test {
+                id: Id::random(),
+                url: format!("http://127.0.0.1:{target}/health"),
+                expected: plugin_url_tests::Expected::Success,
+            },
+        ))
+        .await
+        .unwrap();
     let ms = k.cx_for("chain-exit").call(exit::CheckExit).await.unwrap();
     assert!(ms > 0);
 
+    let old_entry = open_echo_tunnel(inbound.port).await;
+    let next = k
+        .snapshot()
+        .get(&SERVERS)
+        .iter()
+        .find(|s| s.name == "Other")
+        .unwrap()
+        .id;
+    let before = other_tunnels.load(Ordering::SeqCst);
+    k.cx_for("servers")
+        .call(Select::manual(Some(next)))
+        .await
+        .unwrap();
+    k.idle().await;
+    assert_tunnel_closed(old_entry).await;
+    let r = via(inbound.port)
+        .get(format!("http://origin.exit.test:{target}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.text().await.unwrap(), "from origin");
+    assert!(other_tunnels.load(Ordering::SeqCst) > before);
+    let through_exit = open_echo_tunnel(inbound.port).await;
     // No entry: traffic stops instead of going to the exit directly.
     k.cx_for("servers")
         .call(Select::manual(None))
         .await
         .unwrap();
+    k.idle().await;
+    assert_tunnel_closed(through_exit).await;
     assert!(
         via(inbound.port)
             .get(format!("http://127.0.0.1:{target}/"))

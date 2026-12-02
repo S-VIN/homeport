@@ -60,16 +60,18 @@ pub enum Rule {
 }
 impl Rule {
     pub fn wire(&self) -> String {
+        self.wire_to(self.target())
+    }
+    fn wire_to(&self, target: &Target) -> String {
+        let target = target.wire();
         match self {
-            Self::Match(t) => format!("MATCH,{}", t.wire()),
-            Self::Domain(d, t) => format!("DOMAIN,{d},{}", t.wire()),
-            Self::DomainSuffix(d, t) => format!("DOMAIN-SUFFIX,{d},{}", t.wire()),
-            Self::DomainKeyword(d, t) => format!("DOMAIN-KEYWORD,{d},{}", t.wire()),
-            Self::DomainRegex(r, t) => format!("DOMAIN-REGEX,{r},{}", t.wire()),
+            Self::Match(_) => format!("MATCH,{target}"),
+            Self::Domain(d, _) => format!("DOMAIN,{d},{target}"),
+            Self::DomainSuffix(d, _) => format!("DOMAIN-SUFFIX,{d},{target}"),
+            Self::DomainKeyword(d, _) => format!("DOMAIN-KEYWORD,{d},{target}"),
+            Self::DomainRegex(d, _) => format!("DOMAIN-REGEX,{d},{target}"),
             Self::IpCidr {
-                net,
-                target,
-                no_resolve,
+                net, no_resolve, ..
             } => {
                 let kind = if net.addr().is_ipv4() {
                     "IP-CIDR"
@@ -77,21 +79,16 @@ impl Rule {
                     "IP-CIDR6"
                 };
                 let suffix = if *no_resolve { ",no-resolve" } else { "" };
-                format!("{kind},{net},{}{suffix}", target.wire())
+                format!("{kind},{net},{target}{suffix}")
             }
-            Self::GeoIp(c, t) => format!("GEOIP,{c},{}", t.wire()),
-            Self::InName(n, t) => format!("IN-NAME,{n},{}", t.wire()),
-            Self::ProcessName(n, t) => format!("PROCESS-NAME,{n},{}", t.wire()),
+            Self::GeoIp(c, _) => format!("GEOIP,{c},{target}"),
+            Self::InName(n, _) => format!("IN-NAME,{n},{target}"),
+            Self::ProcessName(n, _) => format!("PROCESS-NAME,{n},{target}"),
             Self::RuleSet {
-                name,
-                target,
-                no_resolve,
+                name, no_resolve, ..
             } => {
-                format!(
-                    "RULE-SET,{name},{}{}",
-                    target.wire(),
-                    if *no_resolve { ",no-resolve" } else { "" }
-                )
+                let suffix = if *no_resolve { ",no-resolve" } else { "" };
+                format!("RULE-SET,{name},{target}{suffix}")
             }
         }
     }
@@ -123,6 +120,21 @@ impl Rule {
             | Self::ProcessName(_, t) => t,
             Self::IpCidr { target, .. } | Self::RuleSet { target, .. } => target,
         }
+    }
+}
+
+/// Mihomo skips a matching proxy rule when its outbound cannot carry UDP.
+/// Without a second match the datagram can take a later DIRECT rule, or
+/// mihomo's implicit direct route when the list is exhausted.
+fn append_rules(wire: &mut Vec<String>, rules: &[Rule]) {
+    for rule in rules {
+        wire.push(rule.wire());
+        if matches!(rule.target(), Target::Proxy(_) | Target::Group(_)) {
+            wire.push(rule.wire_to(&Target::Reject));
+        }
+    }
+    if !rules.iter().any(|r| matches!(r, Rule::Match(_))) {
+        wire.push("MATCH,REJECT".into());
     }
 }
 
@@ -588,6 +600,7 @@ pub fn render(cfg: &Config, sys: &System<'_>, listeners: &[&Listener]) -> Value 
         ls.push(json!({"name": format!("checks-{lane}"), "type": "socks", "listen": "127.0.0.1", "port": port,
             "users": [{"username": crate::socks::USER, "password": sys.check_password}]}));
         rules.push(format!("IN-NAME,checks-{lane},test-{lane}"));
+        rules.push(format!("IN-NAME,checks-{lane},REJECT"));
     }
     if let Some(port) = sys.routed_port {
         ls.push(
@@ -619,10 +632,7 @@ pub fn render(cfg: &Config, sys: &System<'_>, listeners: &[&Listener]) -> Value 
         }
         ls.push(v);
     }
-    rules.extend(cfg.rules.iter().map(Rule::wire));
-    if !cfg.rules.iter().any(|r| matches!(r, Rule::Match(_))) {
-        rules.push("MATCH,REJECT".into());
-    }
+    append_rules(&mut rules, &cfg.rules);
     let dns = cfg.dns.as_ref().map_or_else(
         || json!({"enable": false}),
         |d| {
@@ -680,10 +690,8 @@ pub fn render(cfg: &Config, sys: &System<'_>, listeners: &[&Listener]) -> Value 
     if !cfg.listener_rules.is_empty() {
         let sub: serde_json::Map<String, Value> = (cfg.listener_rules.iter())
             .map(|(name, rules)| {
-                let mut wire: Vec<String> = rules.iter().map(Rule::wire).collect();
-                if !rules.iter().any(|r| matches!(r, Rule::Match(_))) {
-                    wire.push("MATCH,REJECT".into());
-                }
+                let mut wire = Vec::new();
+                append_rules(&mut wire, rules);
                 (name.clone(), json!(wire))
             })
             .collect();
@@ -901,7 +909,9 @@ mod tests {
             doc["rules"],
             json!([
                 "IN-NAME,checks-0,test-0",
+                "IN-NAME,checks-0,REJECT",
                 "IN-NAME,checks-1,test-1",
+                "IN-NAME,checks-1,REJECT",
                 "MATCH,REJECT"
             ])
         );
@@ -1000,7 +1010,7 @@ mod tests {
         assert_eq!(doc["listeners"][0]["rule"], "own");
         assert_eq!(
             doc["sub-rules"]["own"],
-            json!(["DOMAIN,example.org,DIRECT", "MATCH,a"])
+            json!(["DOMAIN,example.org,DIRECT", "MATCH,a", "MATCH,REJECT"])
         );
         assert_eq!(doc["rules"], json!(["MATCH,DIRECT"]));
         // Without a final rule the rest is blocked; targets are checked.

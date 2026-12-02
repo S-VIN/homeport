@@ -164,6 +164,15 @@ fn exits(ui: &mut egui::Ui, cx: &mut UiCx) {
                 kit::submitted(ui, &r) && !e.link.trim().is_empty()
             },
         )
+        .add_action(
+            kit::IconButton::new(Icon::Import, "Import exit server file")
+                .enabled(cx.can_choose_file()),
+            |cx| {
+                subscriptions::choose_source_file(cx, "Import exit server file", |cx, text| {
+                    cx.run(Add::new(&EXITS, Exit::new(text)));
+                });
+            },
+        )
         .leading("", 16., |ui, cx, e: &Exit| {
             let pal = kit::colors(ui);
             let on = *cx.get(&ACTIVE) == Some(e.id) && !cx.get(&SETTINGS).warp_exit;
@@ -204,7 +213,7 @@ fn exits(ui: &mut egui::Ui, cx: &mut UiCx) {
         .empty(
             Icon::SignOut,
             "No exit server",
-            "Paste the link of a server to leave through, or set up WARP.",
+            "Paste a server link, import a server file, or set up WARP.",
         )
         .show(ui, cx);
 }

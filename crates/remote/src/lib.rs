@@ -28,12 +28,10 @@ pub enum ToHost {
     File(FileReply),
 }
 
-pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
-
 #[derive(Serialize, Deserialize)]
 pub enum FileDialog {
     Save { name: String, bytes: Vec<u8> },
-    Open,
+    Open { accept: String, max_bytes: u32 },
 }
 
 #[derive(Serialize, Deserialize)]

@@ -72,9 +72,21 @@ impl FrontendSession for WebSession {
         self.0.ui(ui)
     }
     fn file_dialog(&mut self) -> Option<homeport_remote::FileDialog> {
-        use homeport_kernel::configuration::{FILE_NAME, FileAction};
+        use homeport_kernel::configuration::FILE_NAME;
+        use homeport_kernel::ui::FileAction;
         match self.0.take_file_action()? {
-            FileAction::Import => Some(homeport_remote::FileDialog::Open),
+            FileAction::Open {
+                extensions,
+                max_bytes,
+                ..
+            } => Some(homeport_remote::FileDialog::Open {
+                accept: extensions
+                    .iter()
+                    .map(|ext| format!(".{ext}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                max_bytes: max_bytes as u32,
+            }),
             FileAction::Export => match self.0.host().export_configuration() {
                 Ok(bytes) => Some(homeport_remote::FileDialog::Save {
                     name: FILE_NAME.into(),
@@ -361,7 +373,8 @@ impl Window {
         let host = state.session.host().clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            use homeport_kernel::configuration::{FILE_NAME, FileAction, MAX_BYTES};
+            use homeport_kernel::configuration::FILE_NAME;
+            use homeport_kernel::ui::FileAction;
             let started = std::time::Instant::now();
             // Without a portal (or zenity) rfd returns at once, as if cancelled.
             let closed = move || -> FileSelection {
@@ -375,11 +388,11 @@ impl Window {
                 Ok(None)
             };
             let result = async {
-                let dialog =
-                    rfd::AsyncFileDialog::new().add_filter("Homeport configuration", &["sqlite3"]);
+                let dialog = rfd::AsyncFileDialog::new();
                 match action {
                     FileAction::Export => {
                         let Some(file) = dialog
+                            .add_filter("Homeport configuration", &["sqlite3"])
                             .set_title("Export configuration")
                             .set_file_name(FILE_NAME)
                             .save_file()
@@ -396,9 +409,17 @@ impl Window {
                         }
                         Ok(None)
                     }
-                    FileAction::Import => {
-                        let Some(file) = dialog.set_title("Import configuration").pick_file().await
-                        else {
+                    FileAction::Open {
+                        title,
+                        extensions,
+                        max_bytes,
+                    } => {
+                        let dialog = if extensions.is_empty() {
+                            dialog
+                        } else {
+                            dialog.add_filter(title, extensions)
+                        };
+                        let Some(file) = dialog.set_title(title).pick_file().await else {
                             return closed();
                         };
                         use tokio::io::AsyncReadExt;
@@ -407,14 +428,15 @@ impl Window {
                             .map_err(|e| homeport_kernel::Error::msg(e.to_string()))?;
                         let mut bytes = Vec::new();
                         input
-                            .take(MAX_BYTES as u64 + 1)
+                            .take(max_bytes as u64 + 1)
                             .read_to_end(&mut bytes)
                             .await
                             .map_err(|e| homeport_kernel::Error::msg(e.to_string()))?;
-                        if bytes.len() > MAX_BYTES {
-                            return Err(homeport_kernel::Error::msg(
-                                "Configuration exceeds the 32 MiB file limit.",
-                            ));
+                        if bytes.len() > max_bytes {
+                            return Err(homeport_kernel::Error::msg(format!(
+                                "Choose a file up to {}.",
+                                homeport_kernel::kit::bytes(max_bytes as u64)
+                            )));
                         }
                         Ok(Some((file.file_name(), bytes)))
                     }

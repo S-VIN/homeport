@@ -66,7 +66,7 @@ resolver = "2"
 
 # The one version of Homeport: release.yml tags the release and the Docker image with it.
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 repository = "https://github.com/S-VIN/homeport"
 
 [workspace.dependencies]
