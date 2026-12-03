@@ -176,14 +176,8 @@ fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
         .add_form(
             "Add subscription",
             || Source::new(""),
-            |ui, s, width| {
-                let r = kit::input(
-                    ui,
-                    "url",
-                    &mut s.url,
-                    "Subscription URL or server link",
-                    width,
-                );
+            |ui, s| {
+                let r = kit::input(ui, "url", &mut s.url, "Subscription URL or server link");
                 kit::submitted(ui, &r) && !s.url.trim().is_empty()
             },
         )

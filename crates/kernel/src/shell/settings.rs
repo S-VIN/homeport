@@ -63,11 +63,10 @@ pub(super) fn settings(ui: &mut egui::Ui, cx: &mut UiCx) {
     // Rows like every other section: the name left, the value and its
     // actions at the right edge.
     kit::settings_card(ui, |ui| {
-        let update = cx.k.update();
         kit::settings_row(ui, "Version", "", |ui| {
             ui.label(format!("Homeport {}", crate::updates::VERSION));
-            if let Some(u) = update {
-                ui.hyperlink_to(format!("Download {}", u.version), u.url);
+            if Kernel::checks_updates() {
+                update_check(ui, cx);
             }
         });
         let core = crate::updates::version_of(&status.version.clone().unwrap_or_default())
@@ -77,12 +76,7 @@ pub(super) fn settings(ui: &mut egui::Ui, cx: &mut UiCx) {
         });
         let dir = cx.k.data_dir.display().to_string();
         kit::settings_row(ui, "Data folder", "", |ui| {
-            ui.allocate_ui_with_layout(
-                // Fixed: the row measures its control, so it must not follow the room left.
-                vec2(240., 20.),
-                Layout::left_to_right(Align::Center),
-                |ui| kit::middle(ui, &dir, p.foreground),
-            );
+            kit::sized(ui, 240., |ui| kit::middle(ui, &dir, p.foreground));
             if kit::icon_button(ui, Icon::Copy, "Copy path", true).clicked() {
                 ui.ctx().copy_text(dir.clone());
                 cx.notify("Path copied");
@@ -149,4 +143,53 @@ pub(super) fn configuration(ui: &mut egui::Ui, cx: &mut UiCx) {
             }
         });
     }
+}
+
+/// Beside the version: the last check's result and a button to check now.
+fn update_check(ui: &mut egui::Ui, cx: &mut UiCx) {
+    use crate::updates::UpdateCheck;
+    let p = theme::palette(ui);
+    let mut check = false;
+    ui.add_space(theme::SPACE_S);
+    match cx.k.update_check() {
+        UpdateCheck::Unknown => {
+            check = kit::Button::secondary("Check for updates")
+                .icon(Icon::Refresh)
+                .show(ui)
+                .clicked();
+        }
+        UpdateCheck::Checking => {
+            kit::spinner(ui);
+            kit::hint(ui, "Checking…");
+        }
+        UpdateCheck::Latest => {
+            kit::icon(ui, Icon::Check, 14., p.success);
+            note(ui, "Up to date", p.success);
+            check = kit::icon_button(ui, Icon::Refresh, "Check again", true).clicked();
+        }
+        UpdateCheck::Available(u) => {
+            if kit::Button::primary(&format!("Download {}", u.version))
+                .icon(Icon::Open)
+                .show(ui)
+                .on_hover_text("Open the release page")
+                .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&u.url));
+            }
+        }
+        UpdateCheck::Failed(why) => {
+            note(ui, "Couldn't check", p.danger).on_hover_text(why);
+            check = kit::Button::secondary("Try again")
+                .icon(Icon::Refresh)
+                .show(ui)
+                .clicked();
+        }
+    }
+    if check {
+        cx.k.check_updates();
+    }
+}
+/// A short note on one line (a wrapping one would grow the row).
+fn note(ui: &mut egui::Ui, text: &str, ink: egui::Color32) -> egui::Response {
+    ui.add(egui::Label::new(egui::RichText::new(text).size(theme::SMALL).color(ink)).extend())
 }

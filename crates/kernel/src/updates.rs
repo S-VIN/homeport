@@ -19,17 +19,45 @@ pub struct Update {
     pub url: String,
 }
 
+/// Where the update check is, for Settings → About.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UpdateCheck {
+    /// Not checked yet (or the last scheduled check failed).
+    #[default]
+    Unknown,
+    Checking,
+    /// This build is the latest release.
+    Latest,
+    Available(Update),
+    /// A check the user asked for failed: why.
+    Failed(String),
+}
+
 /// The release a toast already announced: once per process, not per kernel restart.
 static TOLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 impl Kernel {
-    pub fn update(&self) -> Option<Update> {
+    pub fn update_check(&self) -> UpdateCheck {
         self.update.lock().unwrap().clone()
+    }
+
+    /// Whether this build checks for updates (Docker servers update their image).
+    pub fn checks_updates() -> bool {
+        !Platform::is_docker()
+    }
+
+    /// Check now, on the user's request: the result shows in Settings.
+    pub fn check_updates(self: &Arc<Self>) {
+        if !Self::checks_updates() || *self.update.lock().unwrap() == UpdateCheck::Checking {
+            return;
+        }
+        let k = self.clone();
+        tokio::spawn(async move { k.check(true).await });
     }
 
     /// Check at start, then every day.
     pub(crate) fn watch_updates(self: &Arc<Self>) {
-        if Platform::is_docker() {
+        if !Self::checks_updates() {
             return;
         }
         let weak = Arc::downgrade(self);
@@ -40,27 +68,51 @@ impl Kernel {
                 let Some(k) = weak.upgrade().filter(|k| !k.closed()) else {
                     return;
                 };
-                match k.latest().await {
-                    Ok(r) if newer(&r.version, VERSION) => {
-                        let mut told = TOLD.lock().unwrap();
-                        if *told != r.version {
-                            told.clone_from(&r.version);
-                            k.notify(
-                                "Update available",
-                                &format!(
-                                    "Homeport {} is available. Download it in Settings.",
-                                    r.version
-                                ),
-                            );
-                        }
-                        *k.update.lock().unwrap() = Some(r);
-                    }
-                    Ok(_) => *k.update.lock().unwrap() = None,
-                    Err(e) => log::warn!("Update check failed: {e}"),
-                }
-                k.repaint();
+                k.check(false).await;
             }
         });
+    }
+
+    /// One check; `asked`: by the user, who sees the result in Settings (a
+    /// failed scheduled check only goes to the log).
+    async fn check(&self, asked: bool) {
+        let before = std::mem::replace(&mut *self.update.lock().unwrap(), UpdateCheck::Checking);
+        self.repaint();
+        let started = tokio::time::Instant::now();
+        let result = self.latest().await;
+        if asked {
+            // A spinner that only blinks reads as nothing happened.
+            tokio::time::sleep_until(started + Duration::from_millis(600)).await;
+        }
+        let state = match result {
+            Ok(r) if newer(&r.version, VERSION) => {
+                let mut told = TOLD.lock().unwrap();
+                if *told != r.version {
+                    told.clone_from(&r.version);
+                    if !asked {
+                        self.notify(
+                            "Update available",
+                            &format!(
+                                "Homeport {} is available. Download it in Settings.",
+                                r.version
+                            ),
+                        );
+                    }
+                }
+                UpdateCheck::Available(r)
+            }
+            Ok(_) => UpdateCheck::Latest,
+            Err(e) => {
+                log::warn!("Update check failed: {e}");
+                match before {
+                    _ if asked => UpdateCheck::Failed(e.to_string()),
+                    UpdateCheck::Checking => UpdateCheck::Unknown,
+                    before => before,
+                }
+            }
+        };
+        *self.update.lock().unwrap() = state;
+        self.repaint();
     }
 
     async fn latest(&self) -> Result<Update> {

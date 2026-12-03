@@ -189,11 +189,15 @@ impl ProxyPage {
                             _ => None,
                         };
                         let r = kit::invalid_scope(ui, wrong(Field::Ip), |ui| {
-                            kit::input(ui, "ip", &mut draft.ip, "127.0.0.1", IP)
+                            kit::sized(ui, IP, |ui| {
+                                kit::input(ui, "ip", &mut draft.ip, "127.0.0.1")
+                            })
                         });
                         enter |= kit::submitted(ui, &r);
                         let r = kit::invalid_scope(ui, wrong(Field::Port), |ui| {
-                            kit::input(ui, "port", &mut draft.port, "Port", PORT)
+                            kit::sized(ui, PORT, |ui| {
+                                kit::input(ui, "port", &mut draft.port, "Port")
+                            })
                         });
                         enter |= kit::submitted(ui, &r);
                         copy_button(ui, cx, saved);
@@ -213,7 +217,9 @@ impl ProxyPage {
                 });
                 if draft.auth {
                     kit::settings_row(ui, "Login", "", |ui| {
-                        let r = kit::input(ui, "login", &mut draft.login, "user", FIELD);
+                        let r = kit::sized(ui, FIELD, |ui| {
+                            kit::input(ui, "login", &mut draft.login, "user")
+                        });
                         enter |= kit::submitted(ui, &r);
                     });
                     let has = saved.login.is_some();
@@ -224,7 +230,9 @@ impl ProxyPage {
                     };
                     kit::settings_row(ui, "Password", help, |ui| {
                         let hint = if has { "Unchanged" } else { "Password" };
-                        let r = kit::password(ui, "password", &mut draft.password, hint, FIELD);
+                        let r = kit::sized(ui, FIELD, |ui| {
+                            kit::password(ui, "password", &mut draft.password, hint)
+                        });
                         enter |= kit::submitted(ui, &r);
                     });
                 }

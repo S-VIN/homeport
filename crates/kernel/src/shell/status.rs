@@ -138,29 +138,23 @@ pub(super) fn status_bar(ui: &mut egui::Ui, cx: &mut UiCx) {
                 cx.scoped(None, |cx| cx.toggle_panels_from(&r));
             }
         }
-        // Chips get all but the right block, as wide as it was last frame.
-        let right_key = egui::Id::unique("status-right-width");
-        let right: f32 = ui.data(|d| d.get_temp(right_key)).unwrap_or(150.);
-        let width = ui.available_width() - right - 8.;
-        ui.allocate_ui_with_layout(
-            vec2(width.max(80.), 24.),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                status_chips(ui, cx);
-            },
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let r = activity_button(ui, cx, &p);
-            cx.s.activity_chip = Some(r.rect);
-            ui.add_space(4.);
-            save_state(ui, cx, &p);
-            let used = ui.min_rect().width();
-            if (used - right).abs() > 0.5 {
-                ui.data_mut(|d| d.insert_temp(right_key, used));
-                ui.ctx().request_repaint();
-            }
-        });
+        // Chips get all but the right block (as wide as its content).
+        let tracks = [kit::Track::Fill(80.), kit::Track::Auto];
+        kit::Line::new(tracks)
+            .height(24.)
+            .gap(8.)
+            .show(ui, |cells| {
+                cells.cell(|ui| {
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    status_chips(ui, cx);
+                });
+                cells.right(|ui| {
+                    let r = activity_button(ui, cx, &p);
+                    cx.s.activity_chip = Some(r.rect);
+                    ui.add_space(4.);
+                    save_state(ui, cx, &p);
+                });
+            });
     });
 }
 

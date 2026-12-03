@@ -171,19 +171,25 @@ pub(super) fn toast(
                 });
                 return;
             }
-            kit::row_line(ui, theme::CONTROL, |ui| {
-                kit::icon(ui, icon, 16., tone);
-                let width = (ui.available_width() - theme::CONTROL - theme::HORIZONTAL_GAP).max(0.);
-                kit::cell(ui, width, |ui| {
+            let tracks = [
+                kit::Track::Fixed(16.),
+                kit::Track::Fill(0.),
+                kit::Track::Fixed(theme::CONTROL),
+            ];
+            kit::Line::new(tracks).show(ui, |cells| {
+                cells.cell(|ui| kit::icon(ui, icon, 16., tone));
+                cells.cell(|ui| {
                     kit::truncated(
                         ui,
                         kit::bold(&n.title, theme::BODY).color(p.foreground),
                         None,
-                    );
+                    )
                 });
-                if kit::icon_button(ui, Icon::Close, "Dismiss", true).clicked() {
-                    clicked = Some(ToastClick::Dismiss);
-                }
+                cells.cell(|ui| {
+                    if kit::icon_button(ui, Icon::Close, "Dismiss", true).clicked() {
+                        clicked = Some(ToastClick::Dismiss);
+                    }
+                });
             });
             if !n.text.is_empty() {
                 let mut text = (*egui::WidgetText::from(

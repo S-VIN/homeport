@@ -54,7 +54,7 @@ pub struct Kernel {
     notices: Mutex<VecDeque<Notice>>,
     next_notice: AtomicU64,
     schedules: Mutex<HashMap<String, Option<Duration>>>,
-    pub(crate) update: Mutex<Option<crate::updates::Update>>,
+    pub(crate) update: Mutex<crate::updates::UpdateCheck>,
     services: Mutex<HashMap<String, RunningService>>,
     pub(crate) catalog: Vec<&'static Plugin>,
     pub(crate) saved_toggles: Mutex<HashMap<String, bool>>,

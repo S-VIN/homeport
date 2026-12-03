@@ -58,6 +58,11 @@ impl<'a> Button<'a> {
         self.width = width;
         self
     }
+    /// As wide as its cell (the main button of a phone's add bar).
+    pub fn fill(mut self) -> Self {
+        self.width = f32::INFINITY;
+        self
+    }
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
@@ -80,6 +85,9 @@ impl<'a> Button<'a> {
     pub fn show(mut self, ui: &mut Ui) -> Response {
         // In a list row on a phone, a button with an icon shows only the icon.
         let full_label = self.text;
+        if self.width.is_infinite() {
+            self.width = ui.available_width();
+        }
         if self.icon.is_some() && compact_row(ui) {
             self.text = "";
             self.width = 0.;

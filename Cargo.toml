@@ -71,6 +71,7 @@ repository = "https://github.com/S-VIN/homeport"
 
 [workspace.dependencies]
 egui = { version = "0.37.0", default-features = false, features = ["serde"] }
+egui_extras = { version = "0.37.0", default-features = false }
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "wayland", "x11", "clipboard", "accesskit", "links"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"

@@ -1,13 +1,14 @@
 use super::*;
 
-/// Single-line text input.
+/// Single-line text input as wide as its container (a [`Line`] cell, a
+/// settings row): the container decides its width.
 pub fn input(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
     value: &mut String,
     placeholder: &str,
-    width: f32,
 ) -> Response {
+    let width = ui.available_width();
     text_input(ui, id, value, placeholder, width, false)
 }
 /// [`input`] that hides what is typed.
@@ -16,8 +17,8 @@ pub fn password(
     id: impl egui::AsIdSalt,
     value: &mut String,
     placeholder: &str,
-    width: f32,
 ) -> Response {
+    let width = ui.available_width();
     text_input(ui, id, value, placeholder, width, true)
 }
 fn text_input(
@@ -31,7 +32,7 @@ fn text_input(
     // The frame's stroke lies outside the asked width: take it off, so the
     // field ends where the layout planned (aligned with the cards below).
     let stroke = ui.visuals().widgets.inactive.bg_stroke.width;
-    let width = (width * super::settings::stretch(ui) - 2. * stroke).max(24.);
+    let width = (width - 2. * stroke).max(24.);
     let r = ui
         .push_id(id, |ui| {
             ui.add(
@@ -186,6 +187,8 @@ pub fn field(
         Ok::<_, String>(s.to_owned())
     })
 }
+/// `width` is the field's own width (a port is short, a link long); under
+/// the label of a narrow settings row it takes the whole line.
 /// [`field`] whose text must pass `check` ([`port`]): the checked value comes
 /// back once; a wrong one stays in the field, outlined in red with the reason
 /// beside it, until it is fixed or Escape restores the saved value.
@@ -202,7 +205,8 @@ pub fn checked_field<T, E: Into<String>>(
     let mut draft: String = ui
         .data(|d| d.get_temp(key))
         .unwrap_or_else(|| saved.to_owned());
-    let r = input(ui, id, &mut draft, placeholder, width);
+    let width = width * super::settings::stretch(ui);
+    let r = text_input(ui, id, &mut draft, placeholder, width, false);
     let mut out = None;
     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         draft = saved.to_owned();
@@ -310,16 +314,17 @@ pub fn committed(ui: &Ui, response: &Response) -> bool {
     ui.is_enabled() && (response.lost_focus() || submitted(ui, response))
 }
 
-/// One row of form fields sharing a width: text inputs split what the fixed
-/// controls leave, a choice is as wide as its longest option. No pixel math
-/// in plugins:
-/// `kit::Fields::new(width).input("pattern", &mut r.pattern, "Domain").choice("route", &mut r.action, Route::ALL).show(ui)`
+/// One row of form fields as wide as its container: text inputs share what
+/// the choices leave, a choice is as wide as its longest option and gives
+/// way down to half of it; too narrow (a phone), each input takes a line and
+/// choices next to each other share one. No widths in plugins:
+/// `kit::Fields::new().input("pattern", &mut r.pattern, "Domain").choice("route", &mut r.action, Route::ALL).show(ui)`
 #[must_use]
+#[derive(Default)]
 pub struct Fields<'a> {
-    width: f32,
     items: Vec<Field<'a>>,
 }
-type Draw<'a> = Box<dyn FnOnce(&mut Ui, f32) + 'a>;
+type Draw<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 enum Field<'a> {
     Input {
         id: &'static str,
@@ -327,15 +332,12 @@ enum Field<'a> {
         placeholder: &'a str,
         help: &'a str,
     },
-    /// Sized to fit `text` (e.g. the longest option).
+    /// Sized to fit `text` (e.g. the longest option); draws into its cell.
     Fixed { text: String, draw: Draw<'a> },
 }
 impl<'a> Fields<'a> {
-    pub fn new(width: f32) -> Self {
-        Self {
-            width,
-            items: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
     /// A text input; `help` (if any) is its tooltip.
     pub fn input(mut self, id: &'static str, value: &'a mut String, placeholder: &'a str) -> Self {
@@ -366,7 +368,8 @@ impl<'a> Fields<'a> {
             .map(|o| o.to_string())
             .max_by_key(|t| t.chars().count())
             .unwrap_or_default();
-        let draw = move |ui: &mut Ui, width: f32| {
+        let draw = move |ui: &mut Ui| {
+            let width = ui.available_width();
             choice(ui, id, value, options, width, "");
         };
         self.items.push(Field::Fixed {
@@ -390,7 +393,8 @@ impl<'a> Fields<'a> {
             .chain([placeholder.to_owned()])
             .max_by_key(|t| t.chars().count())
             .unwrap_or_default();
-        let draw = move |ui: &mut Ui, width: f32| {
+        let draw = move |ui: &mut Ui| {
+            let width = ui.available_width();
             let shown = options
                 .iter()
                 .find(|(v, _)| v == value)
@@ -409,71 +413,47 @@ impl<'a> Fields<'a> {
         });
         self
     }
-    /// Draw the row; true when Enter was pressed in an input.
+    /// Draw the fields; true when Enter was pressed in an input.
     pub fn show(self, ui: &mut Ui) -> bool {
-        let gap = theme::HORIZONTAL_GAP;
-        // A fixed control: its text, the arrow and padding.
-        let painter = ui.painter().clone();
-        let fit = move |text: &str| {
+        // A choice: its text, the arrow and padding.
+        let fit = |text: &str| {
             let font = FontId::proportional(theme::BODY);
-            (painter
+            (ui.painter()
                 .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
                 .size()
                 .x
                 + 44.)
                 .clamp(90., 240.)
         };
-        let natural: f32 = self
-            .items
-            .iter()
-            .map(|f| {
-                if let Field::Fixed { text, .. } = f {
-                    fit(text) + gap
-                } else {
-                    0.
-                }
-            })
-            .sum();
-        let inputs = self
-            .items
-            .iter()
+        let inputs = (self.items.iter())
             .filter(|f| matches!(f, Field::Input { .. }))
-            .count() as f32;
-        // Too narrow (a phone): one field per line, full width, in the same order.
-        let stacked = natural > 0.
-            && (phone(ui) || (inputs > 0. && self.width - natural < inputs * (160. + gap)));
-        // Choices give up width (down to their share) before inputs get narrower than 80.
-        let room = self.width - inputs * (80. + gap);
-        let scale = if natural > room && natural > 0. {
-            (room / natural).max(0.5)
-        } else if inputs == 0. && natural > 0. {
-            // Only choices: they share the whole row, the button stays at its end.
-            (self.width + gap) / natural
-        } else {
-            1.
+            .count();
+        let track = |f: &Field<'_>, min: f32| match f {
+            Field::Input { .. } => Track::Fill(min),
+            // Only choices: they share the whole row.
+            Field::Fixed { .. } if inputs == 0 => Track::Fill(0.),
+            Field::Fixed { text, .. } => Track::Shrink(fit(text)),
         };
-        let fixed = natural * scale;
-        // `width` ends where the next control starts after one more gap, so
-        // the fields together leave out the last gap only.
-        let rest = if stacked {
-            self.width
-        } else if inputs > 0. {
-            ((self.width - fixed + gap) / inputs - gap).max(60.)
-        } else {
-            0.
-        };
-        let width = self.width;
-        let fit = move |text: &str| (fit(text) + gap) * scale - gap;
+        // An input narrower than 160 beside choices at their full width
+        // reads badly: the fields wrap. On one line the choices give way
+        // before an input gets narrower than 80.
+        let natural: Vec<Track> = (self.items.iter())
+            .map(|f| match track(f, 160.) {
+                Track::Shrink(w) => Track::Fixed(w),
+                t => t,
+            })
+            .collect();
+        let tracks: Vec<Track> = self.items.iter().map(|f| track(f, 80.)).collect();
+        let stacked = phone(ui) || (inputs > 0 && !fits(ui, &natural));
         let mut submitted = false;
-        // `shared`: the width of a choice on a stacked line.
-        let mut draw = |ui: &mut Ui, field: Field<'a>, shared: Option<f32>| match field {
+        let mut draw = |ui: &mut Ui, field: Field<'a>| match field {
             Field::Input {
                 id,
                 value,
                 placeholder,
                 help,
             } => {
-                let r = input(ui, id, value, placeholder, rest);
+                let r = input(ui, id, value, placeholder);
                 let r = if help.is_empty() {
                     r
                 } else {
@@ -481,33 +461,36 @@ impl<'a> Fields<'a> {
                 };
                 submitted |= self::submitted(ui, &r);
             }
-            Field::Fixed { text, draw } => draw(ui, shared.unwrap_or_else(|| fit(&text))),
+            Field::Fixed { draw, .. } => draw(ui),
         };
-        if stacked {
-            // In the same order: an input a line at full width, choices next
-            // to each other share a line (a type picked first stays first).
-            let mut lines: Vec<Vec<Field<'a>>> = Vec::new();
-            for f in self.items {
-                let choice = matches!(f, Field::Fixed { .. });
-                match lines.last_mut() {
-                    Some(line) if choice && matches!(line[0], Field::Fixed { .. }) => line.push(f),
-                    _ => lines.push(vec![f]),
-                }
-            }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = theme::SPACE_S;
-                for line in lines {
-                    let n = line.len() as f32;
-                    let shared = (width - gap * (n - 1.)) / n;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        line.into_iter().for_each(|f| draw(ui, f, Some(shared)));
-                    });
+        if !stacked {
+            Line::new(tracks).show(ui, |cells| {
+                for f in self.items {
+                    cells.cell(|ui| draw(ui, f));
                 }
             });
-        } else {
-            self.items.into_iter().for_each(|f| draw(ui, f, None));
+            return submitted;
         }
+        // In the same order: an input a line, choices next to each other
+        // share a line (a type picked first stays first).
+        let mut lines: Vec<Vec<Field<'a>>> = Vec::new();
+        for f in self.items {
+            let choice = matches!(f, Field::Fixed { .. });
+            match lines.last_mut() {
+                Some(line) if choice && matches!(line[0], Field::Fixed { .. }) => line.push(f),
+                _ => lines.push(vec![f]),
+            }
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = theme::SPACE_S;
+            for line in lines {
+                Line::new(vec![Track::Fill(0.); line.len()]).show(ui, |cells| {
+                    for f in line {
+                        cells.cell(|ui| draw(ui, f));
+                    }
+                });
+            }
+        });
         submitted
     }
 }

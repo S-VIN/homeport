@@ -81,8 +81,14 @@ const COUNTRIES: &[(&str, &str)] = &[
     ("br", "🇧🇷 Brazil"),
 ];
 
-/// The add bar: a type, then what it needs. The draft keeps the full pattern.
-fn rule_fields(ui: &mut egui::Ui, inbounds: &[(String, String)], r: &mut Rule, width: f32) -> bool {
+/// The add bar: a type, then what it needs. The draft keeps the full pattern;
+/// `picked` remembers the type while there is nothing typed to tell it.
+fn rule_fields(
+    ui: &mut egui::Ui,
+    picked_kind: &Local<Kind>,
+    inbounds: &[(String, String)],
+    r: &mut Rule,
+) -> bool {
     let sandboxed = sandboxed();
     let kinds: Vec<Kind> = Kind::ALL
         .iter()
@@ -93,9 +99,8 @@ fn rule_fields(ui: &mut egui::Ui, inbounds: &[(String, String)], r: &mut Rule, w
             _ => true,
         })
         .collect();
-    let key = ui.scope_id().with("rule-kind");
-    let mut kind: Kind = ui
-        .data(|d| d.get_temp(key))
+    let mut kind: Kind = picked_kind
+        .get()
         .or_else(|| Kind::of(&r.pattern))
         .unwrap_or(Kind::Domain);
     let pattern = r.pattern.trim();
@@ -104,7 +109,7 @@ fn rule_fields(ui: &mut egui::Ui, inbounds: &[(String, String)], r: &mut Rule, w
         _ => pattern.to_owned(),
     };
     let mut picked = kind;
-    let fields = kit::Fields::new(width).choice("kind", &mut picked, &kinds);
+    let fields = kit::Fields::new().choice("kind", &mut picked, &kinds);
     let fields = match kind {
         Kind::Domain => fields
             .input("pattern", &mut value, "example.org or *tube*")
@@ -128,7 +133,7 @@ fn rule_fields(ui: &mut egui::Ui, inbounds: &[(String, String)], r: &mut Rule, w
     };
     let enter = fields.choice("route", &mut r.action, Route::ALL).show(ui);
     if picked != kind {
-        ui.data_mut(|d| d.insert_temp(key, picked));
+        picked_kind.set(picked);
         // A country or an inbound means nothing as typed text, and back.
         let closed = |k| matches!(k, Kind::GeoIp | Kind::Inbound | Kind::Everything);
         if closed(picked) || closed(kind) {
@@ -199,6 +204,7 @@ pub(crate) fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
     // Listeners other plugins label (`vless` → "VLESS clients").
     let labels = cx.core().labels();
     let inbounds = labels.inbounds().to_vec();
+    let kind_state = cx.local("rule-kind");
     ListEditor::new(&RULES)
         .add_form(
             "Add routing rule",
@@ -207,7 +213,7 @@ pub(crate) fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
                 pattern: String::new(),
                 action: Route::Proxy,
             },
-            move |ui, r, width| rule_fields(ui, &inbounds, r, width),
+            move |ui, r| rule_fields(ui, &kind_state, &inbounds, r),
         )
         // The type leads, as in the add form.
         .leading("Type", 76., |ui, _, r: &Rule| {

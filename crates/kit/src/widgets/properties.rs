@@ -10,42 +10,44 @@ pub fn property(ui: &mut Ui, label: &str, value: &str) {
         let hovered = ui
             .data(|d| d.get_temp::<Rect>(id))
             .is_some_and(|r| ui.rect_contains_pointer(r));
-        let width = ui.available_width() - if long { 26. } else { 0. };
-        let r = ui.allocate_ui_with_layout(
-            vec2(width, 20.),
-            Layout::left_to_right(Align::Center),
-            |ui| {
+        let tracks: &[Track] = if long {
+            &[Track::Fill(0.), Track::Fixed(CONTROL)]
+        } else {
+            &[Track::Fill(0.)]
+        };
+        Line::new(tracks).height(20.).show(ui, |cells| {
+            cells.cell(|ui| {
                 truncated(ui, RichText::new(value).color(p.foreground), None);
-            },
-        );
-        ui.data_mut(|d| d.insert_temp(id, r.response.rect.expand2(vec2(30., 2.))));
-        if long && (hovered || ui.ctx().memory(|m| m.has_focus(id))) {
-            let c = icon_button(ui, Icon::Copy, "Copy", true);
-            if c.clicked() {
-                ui.ctx().copy_text(value.to_owned());
+                let rect = ui.max_rect().expand2(vec2(30., 2.));
+                ui.data_mut(|d| d.insert_temp(id, rect));
+            });
+            if long {
+                cells.cell(|ui| {
+                    if (hovered || ui.ctx().memory(|m| m.has_focus(id)))
+                        && icon_button(ui, Icon::Copy, "Copy", true).clicked()
+                    {
+                        ui.ctx().copy_text(value.to_owned());
+                    }
+                });
             }
-        }
+        });
     });
 }
 /// A property line with a custom value (a tag, colored text…).
 pub fn property_with(ui: &mut Ui, label: &str, value: impl FnOnce(&mut Ui)) {
     let p = theme::palette(ui);
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 22.),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_height(22.);
-            ui.spacing_mut().item_spacing.x = theme::HORIZONTAL_GAP;
-            cell(ui, theme::LABEL_WIDTH, |ui| {
+    Line::new([Track::Fixed(theme::LABEL_WIDTH), Track::Fill(0.)])
+        .height(22.)
+        .show(ui, |cells| {
+            cells.cell(|ui| {
                 ui.add(
                     egui::Label::new(RichText::new(label).size(theme::SMALL).color(p.muted))
                         .truncate(),
                 );
             });
             // Properties are never compact, also in a row's expanded details.
-            outside_row(ui, value);
-        },
-    );
+            cells.cell(|ui| outside_row(ui, value));
+        });
 }
 /// A status line: a colored icon before wrapping text ("Listener · Running").
 pub fn property_status(ui: &mut Ui, label: &str, icon: Icon, color: Color32, text: &str) {

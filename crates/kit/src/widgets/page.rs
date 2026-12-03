@@ -5,111 +5,93 @@ use super::*;
 /// counter without room is cut short (the whole text on hover) or hidden.
 pub fn page_header(ui: &mut Ui, title: &str, counter: &str, actions: impl FnOnce(&mut Ui)) {
     let p = theme::palette(ui);
-    let id = ui.scope_id().with(("page-header", title));
-    let actions_width: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.);
-    let width = ui.available_width();
-    ui.allocate_ui_with_layout(
-        vec2(width, 30.),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_size(vec2(width, 30.));
-            ui.spacing_mut().item_spacing.x = theme::HORIZONTAL_GAP;
-            let title =
+    Line::new([Track::Fill(0.), Track::Auto])
+        .height(30.)
+        .show(ui, |cells| {
+            cells.cell(|ui| {
                 ui.add(egui::Label::new(bold(title, theme::TITLE).color(p.foreground)).truncate());
-            let room = width - title.rect.width() - actions_width - 3. * theme::HORIZONTAL_GAP;
-            if !counter.is_empty() && room >= 48. {
-                ui.add_space(2.);
-                ui.scope(|ui| {
-                    ui.set_max_width(room - 2.);
+                if !counter.is_empty() && ui.available_width() >= 48. {
+                    ui.add_space(2.);
                     ui.add(
                         egui::Label::new(RichText::new(counter).size(theme::SMALL).color(p.muted))
                             .truncate(),
                     );
-                });
-            }
-            // Not `min_rect`: the row's minimum size already spans the width.
-            // The cursor already stands a gap past the last widget.
-            let left = ui.cursor().left();
-            let free = (ui.max_rect().right() - left - actions_width).max(0.);
-            ui.add_space(free);
-            let w = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::HORIZONTAL_GAP;
-                    let start = ui.cursor().left();
-                    ui.data_mut(|d| d.insert_temp(in_header_id(), true));
-                    actions(ui);
-                    ui.data_mut(|d| d.remove::<bool>(in_header_id()));
-                    ui.min_rect().right() - start
-                })
-                .inner;
-            if (w - actions_width).abs() > 0.5 {
-                ui.data_mut(|d| d.insert_temp(id, w));
-                ui.ctx().request_discard("page header actions resized");
-            }
-        },
-    );
+                }
+            });
+            cells.cell(|ui| {
+                ui.data_mut(|d| d.insert_temp(in_header_id(), true));
+                actions(ui);
+                ui.data_mut(|d| d.remove::<bool>(in_header_id()));
+            });
+        });
     ui.add_space(theme::SPACE_S);
 }
 
-/// Inputs followed by Add and an optional compact action. On phones the
-/// actions share a row below the inputs. Returns (add, secondary action).
+/// Inputs followed by Add and an optional compact action, as wide as the
+/// container: `fields` draws into the room the buttons leave (with
+/// [`Fields`] or [`input`]). On phones the buttons share a row below the
+/// inputs. Returns (add, secondary action).
 pub fn add_bar(
     ui: &mut Ui,
     label: &str,
     enabled: bool,
     action: Option<IconButton<'_>>,
-    fields: impl FnOnce(&mut Ui, f32) -> bool,
+    fields: impl FnOnce(&mut Ui) -> bool,
 ) -> (bool, bool) {
     let phone = phone(ui);
-    let extra = if action.is_some() {
-        CONTROL + theme::HORIZONTAL_GAP
-    } else {
-        0.
-    };
-    let width = ui.available_width();
-    let button = if phone { width - extra } else { 64. };
-    let field_width = if phone {
-        width
-    } else {
-        width - button - extra - theme::HORIZONTAL_GAP
-    };
-    let bar = |ui: &mut Ui| {
-        let typing = ui.scope_id().with("add-bar-focus");
-        let enter = fields(ui, field_width);
+    let typing = ui.scope_id().with("add-bar-focus");
+    let mut enter = false;
+    let draw_fields = |ui: &mut Ui| {
+        enter = fields(ui);
         if let Some(f) = ui.memory(|m| m.focused()) {
             ui.data_mut(|d| d.insert_temp(typing, f));
         }
-        let buttons = |ui: &mut Ui| {
-            let response = Button::primary("Add")
-                .icon(Icon::Add)
-                .width(button)
-                .enabled(enabled)
-                .show(ui);
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-            let secondary = action.is_some_and(|a| a.show(ui).clicked());
-            (enabled && (enter || response.clicked()), secondary)
-        };
-        let result = if phone {
-            ui.horizontal(buttons).inner
-        } else {
-            buttons(ui)
-        };
-        if enter && let Some(f) = ui.data(|d| d.get_temp::<egui::Id>(typing)) {
-            ui.memory_mut(|m| m.request_focus(f));
-        }
-        result
     };
-    let result = if phone {
+    let add_button = |ui: &mut Ui| {
+        let button = if phone {
+            Button::primary("Add").fill()
+        } else {
+            Button::primary("Add").width(64.)
+        };
+        let response = button.icon(Icon::Add).enabled(enabled).show(ui);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        response.clicked()
+    };
+    let mut tracks = vec![Track::Fill(0.), Track::Auto];
+    if action.is_some() {
+        tracks.push(Track::Fixed(CONTROL));
+    }
+    let mut secondary = false;
+    let clicked = if phone {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = theme::SPACE_S;
-            bar(ui)
+            draw_fields(ui);
+            // The buttons below the fields: Add takes the line.
+            tracks.remove(1);
+            Line::new(&tracks).show(ui, |cells| {
+                let clicked = cells.cell(add_button);
+                if let Some(a) = action {
+                    secondary = cells.cell(|ui| a.show(ui).clicked());
+                }
+                clicked
+            })
         })
         .inner
     } else {
-        ui.horizontal(bar).inner
+        Line::new(&tracks).show(ui, |cells| {
+            cells.cell(draw_fields);
+            let clicked = cells.cell(add_button);
+            if let Some(a) = action {
+                secondary = cells.cell(|ui| a.show(ui).clicked());
+            }
+            clicked
+        })
     };
+    if enter && let Some(f) = ui.data(|d| d.get_temp::<egui::Id>(typing)) {
+        ui.memory_mut(|m| m.request_focus(f));
+    }
     ui.add_space(theme::SPACE_M);
-    result
+    (enabled && (enter || clicked), secondary)
 }
 
 fn card_frame(ui: &Ui, margin: f32) -> egui::Frame {
@@ -217,23 +199,13 @@ pub fn list_card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 /// Column captions at the top of a list card, followed by a divider.
 pub fn list_header(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     // Same horizontal inset as the rows below, on both sides.
-    let inset = INSET - theme::SPACE_S;
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 26.),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_size(vec2(ui.available_width(), 26.));
-            ui.add_space(inset);
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width() - inset, 26.),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_min_size(vec2(ui.available_width(), 26.));
-                    add(ui);
-                },
-            );
-        },
-    );
+    let inset = (INSET - theme::SPACE_S) as i8;
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(inset, 0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui);
+        });
     separator(ui);
     ui.add_space(theme::SPACE_XS);
 }
@@ -364,12 +336,6 @@ pub fn phone(ui: &Ui) -> bool {
 pub fn compact_row(ui: &Ui) -> bool {
     phone(ui) && ui.ctx().data(|d| d.get_temp(in_row_id()).unwrap_or(false))
 }
-/// Cell for a row's trailing action button(s) of `width`; on phones it shrinks
-/// to one icon button. Use the same call in the list header to keep columns aligned.
-pub fn action_cell<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    cell_right(ui, if phone(ui) { CONTROL } else { width }, add)
-}
-
 /// The main line of a row: fixed height, vertically centered, left to right.
 pub fn row_line<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.allocate_ui_with_layout(
@@ -666,31 +632,37 @@ pub fn banner(ui: &mut Ui, tone: Tone, text: &str, action_label: Option<&str>) -
         .inner_margin(egui::Margin::symmetric(INSET as i8, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                let icon_kind = match tone {
-                    Tone::Danger => Icon::Error,
-                    Tone::Warning => Icon::Warning,
-                    Tone::Success => Icon::Connected,
-                    _ => Icon::Info,
+            let icon = match tone {
+                Tone::Danger => Icon::Error,
+                Tone::Warning => Icon::Warning,
+                Tone::Success => Icon::Connected,
+                _ => Icon::Info,
+            };
+            let mut tracks = vec![Track::Fixed(16.), Track::Fill(0.)];
+            if action_label.is_some() {
+                tracks.push(Track::Auto);
+            }
+            // The text may wrap: the line grows with it, icon and action stay
+            // beside its first line.
+            let line = ui.text_style_height(&egui::TextStyle::Body);
+            Line::new(tracks).height(0.).show(ui, |cells| {
+                // With an action, the first line of text centers on the button.
+                let pad = if action_label.is_some() {
+                    ((CONTROL - line) / 2.).max(0.)
+                } else {
+                    0.
                 };
-                // Centered on the first line of the text, which may wrap.
-                let line = ui.text_style_height(&egui::TextStyle::Body);
-                let (rect, _) = ui.allocate_exact_size(vec2(16., line), Sense::hover());
-                crate::icons::paint_sized(ui.painter(), rect.center(), icon_kind, 16., ink);
-                let action_w = if action_label.is_some() { 110. } else { 0. };
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width() - action_w, 0.),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).color(p.foreground)).wrap());
-                    },
-                );
+                cells.top(|ui| {
+                    ui.add_space(pad);
+                    let (rect, _) = ui.allocate_exact_size(vec2(16., line), Sense::hover());
+                    crate::icons::paint_sized(ui.painter(), rect.center(), icon, 16., ink);
+                });
+                cells.top(|ui| {
+                    ui.add_space(pad);
+                    ui.add(egui::Label::new(RichText::new(text).color(p.foreground)).wrap());
+                });
                 if let Some(a) = action_label {
-                    // Only as tall as a button: a layout of its own fills the page.
-                    let room = vec2(ui.available_width(), CONTROL);
-                    ui.allocate_ui_with_layout(room, Layout::right_to_left(Align::Center), |ui| {
-                        clicked = Button::secondary(a).show(ui).clicked();
-                    });
+                    cells.top(|ui| clicked = Button::secondary(a).show(ui).clicked());
                 }
             });
         });

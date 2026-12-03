@@ -232,33 +232,36 @@ fn servers_list(
             }
             let on = selected == Some(s.name.as_str());
             kit::row(ui, i, on, |ui, _| {
-                kit::row_line(ui, theme::ROW, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        kit::action_cell(ui, ACTION, |ui| {
-                            let (label, icon) = if on {
-                                ("Disconnect", Icon::Disconnect)
-                            } else {
-                                ("Connect", Icon::Link)
-                            };
-                            let r = kit::Button::secondary(label)
-                                .icon(icon)
-                                .width(ACTION)
-                                .enabled(on || core_ok)
-                                .show(ui)
-                                .on_disabled_hover_text("Core offline");
-                            if r.clicked() {
-                                choice = Some((!on).then(|| s.name.clone()));
-                            }
-                        });
-                        kit::cell_right(ui, DELAY, |ui| delay(ui, delays.get(&s.name)));
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            kit::badge(
-                                ui,
-                                &s.protocol.to_string().to_uppercase(),
-                                kit::Tone::Neutral,
-                            );
-                            kit::truncated(ui, s.name.as_str(), None);
-                        });
+                let tracks = [
+                    kit::Track::Fill(40.),
+                    kit::Track::Fixed(DELAY),
+                    kit::action_track(ui, ACTION),
+                ];
+                kit::Line::new(tracks).height(theme::ROW).show(ui, |cells| {
+                    cells.cell(|ui| {
+                        kit::badge(
+                            ui,
+                            &s.protocol.to_string().to_uppercase(),
+                            kit::Tone::Neutral,
+                        );
+                        kit::truncated(ui, s.name.as_str(), None);
+                    });
+                    cells.right(|ui| delay(ui, delays.get(&s.name)));
+                    cells.cell(|ui| {
+                        let (label, icon) = if on {
+                            ("Disconnect", Icon::Disconnect)
+                        } else {
+                            ("Connect", Icon::Link)
+                        };
+                        let r = kit::Button::secondary(label)
+                            .icon(icon)
+                            .fill()
+                            .enabled(on || core_ok)
+                            .show(ui)
+                            .on_disabled_hover_text("Core offline");
+                        if r.clicked() {
+                            choice = Some((!on).then(|| s.name.clone()));
+                        }
                     });
                 });
             });
@@ -302,16 +305,15 @@ fn kind(pattern: &str) -> Kind {
     }
 }
 
-fn rule_fields(ui: &mut egui::Ui, r: &mut Rule, width: f32) -> bool {
-    let key = ui.scope_id().with("rule-kind");
-    let kind: Kind = ui.data(|d| d.get_temp(key)).unwrap_or(Kind::Domain);
+fn rule_fields(ui: &mut egui::Ui, picked_kind: &Local<Kind>, r: &mut Rule) -> bool {
+    let kind = picked_kind.get_or(Kind::Domain);
     let mut picked = kind;
     let mut value = if r.pattern == "*" {
         String::new()
     } else {
         r.pattern.clone()
     };
-    let fields = kit::Fields::new(width).choice("kind", &mut picked, Kind::ALL);
+    let fields = kit::Fields::new().choice("kind", &mut picked, Kind::ALL);
     let fields = match kind {
         Kind::Domain => fields
             .input("pattern", &mut value, "example.org or *tube*")
@@ -321,7 +323,7 @@ fn rule_fields(ui: &mut egui::Ui, r: &mut Rule, width: f32) -> bool {
     };
     let enter = fields.choice("route", &mut r.action, Route::ALL).show(ui);
     if picked != kind {
-        ui.data_mut(|d| d.insert_temp(key, picked));
+        picked_kind.set(picked);
     }
     r.pattern = match picked {
         Kind::Everything => "*".to_owned(),
@@ -331,6 +333,7 @@ fn rule_fields(ui: &mut egui::Ui, r: &mut Rule, width: f32) -> bool {
 }
 
 fn rules(ui: &mut egui::Ui, cx: &mut UiCx) {
+    let picked = cx.local("rule-kind");
     ListEditor::new(&RULES)
         .add_form(
             "Add routing rule",
@@ -339,7 +342,7 @@ fn rules(ui: &mut egui::Ui, cx: &mut UiCx) {
                 pattern: String::new(),
                 action: Route::Proxy,
             },
-            rule_fields,
+            move |ui, r| rule_fields(ui, &picked, r),
         )
         .leading("Type", 76., |ui, _, r: &Rule| {
             kit::badge(ui, &kind(&r.pattern).to_string(), kit::Tone::Neutral);

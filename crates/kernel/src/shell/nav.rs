@@ -111,14 +111,14 @@ pub(super) fn navigation(root: &mut egui::Ui, cx: &mut UiCx, p: &kit::Palette, r
                 .align(egui::RectAlign::TOP_END)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
                 .show(|ui| {
-                    ui.set_min_width(170.);
+                    ui.set_width(170.);
                     // Many pages on a short screen: the list scrolls above the tab.
                     let room = (r.rect.top() - ui.ctx().content_rect().top() - 24.).max(80.);
                     egui::ScrollArea::vertical()
                         .max_height(room)
                         .show(ui, |ui| {
                             for t in &overflow {
-                                if side_tab(ui, p, t, cx.s.page == t.id, 170.).clicked() {
+                                if side_tab(ui, p, t, cx.s.page == t.id).clicked() {
                                     cx.s.page = t.id;
                                 }
                             }
@@ -197,9 +197,8 @@ pub(super) fn side_tab(
     p: &kit::Palette,
     t: &Tab,
     active: bool,
-    width: f32,
 ) -> egui::Response {
-    side_row(ui, p, t.id, t.title, t.icon, active, width)
+    side_row(ui, p, t.id, t.title, t.icon, active)
 }
 fn side_row(
     ui: &mut egui::Ui,
@@ -208,9 +207,8 @@ fn side_row(
     title: &str,
     icon: Icon,
     active: bool,
-    width: f32,
 ) -> egui::Response {
-    let (_, rect) = ui.allocate_space(vec2(width, 32.));
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 32.));
     let response = ui.interact(
         rect,
         ui.scope_id().with(("navigation", id)),
@@ -269,7 +267,6 @@ pub(super) fn sidebar(root: &mut egui::Ui, cx: &mut UiCx, p: &kit::Palette, rect
     );
     let ui = &mut ui;
     ui.spacing_mut().item_spacing.y = 2.;
-    let width = inner.width();
     let mut group = None;
     let (pages, plugins): (Vec<Tab>, Vec<Tab>) =
         tabs(cx).into_iter().partition(|t| t.id != PLUGINS_PAGE);
@@ -280,7 +277,7 @@ pub(super) fn sidebar(root: &mut egui::Ui, cx: &mut UiCx, p: &kit::Palette, rect
             ui.add_space(theme::SPACE_XS + 1.);
         }
         group = Some(t.group);
-        if side_tab(ui, p, &t, cx.s.page == t.id, width).clicked() {
+        if side_tab(ui, p, &t, cx.s.page == t.id).clicked() {
             cx.s.page = t.id;
         }
     }
@@ -288,32 +285,23 @@ pub(super) fn sidebar(root: &mut egui::Ui, cx: &mut UiCx, p: &kit::Palette, rect
     let bottom = 24. + 3. * (2. + 32.);
     ui.add_space((ui.available_height() - bottom).max(theme::SPACE_L));
     // Room kept for the save state, so the rows below don't move.
-    ui.allocate_ui_with_layout(
-        vec2(width, 24.),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_size(vec2(width, 24.));
-            ui.add_space(10.);
-            save_state(ui, cx, p);
-        },
-    );
+    kit::Line::new([kit::Track::Fill(0.)])
+        .height(24.)
+        .show(ui, |cells| {
+            cells.cell(|ui| {
+                ui.add_space(10.);
+                save_state(ui, cx, p);
+            })
+        });
     let a = Activity::of(cx);
-    let r = side_row(
-        ui,
-        p,
-        "activity",
-        &a.text,
-        Icon::Tasks,
-        cx.s.activity_open,
-        width,
-    )
-    .on_hover_text(&a.tip);
+    let r =
+        side_row(ui, p, "activity", &a.text, Icon::Tasks, cx.s.activity_open).on_hover_text(&a.tip);
     a.mark(ui, p, r.rect.left_center() + vec2(25., -6.));
     if r.clicked() {
         a.toggle(cx);
     }
     for t in plugins {
-        if side_tab(ui, p, &t, cx.s.page == t.id, width).clicked() {
+        if side_tab(ui, p, &t, cx.s.page == t.id).clicked() {
             cx.s.page = t.id;
         }
     }
@@ -323,7 +311,7 @@ pub(super) fn sidebar(root: &mut egui::Ui, cx: &mut UiCx, p: &kit::Palette, rect
         icon: Icon::Settings,
         group: "",
     };
-    if side_tab(ui, p, &settings, cx.s.page == SETTINGS_PAGE, width).clicked() {
+    if side_tab(ui, p, &settings, cx.s.page == SETTINGS_PAGE).clicked() {
         cx.s.page = SETTINGS_PAGE;
     }
     r.rect

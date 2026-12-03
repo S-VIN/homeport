@@ -279,8 +279,8 @@ fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
                 url: String::new(),
                 expected: Expected::NoContent,
             },
-            |ui, t, width| {
-                kit::Fields::new(width)
+            |ui, t| {
+                kit::Fields::new()
                     .input("url", &mut t.url, "https://example.org/")
                     .help(
                         "HEAD requests; redirects are not followed. Only a matching status passes.",

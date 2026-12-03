@@ -277,7 +277,9 @@ impl ServersPage {
             Some((id, draft)) if *id == s.id => {
                 // Read before the field: it gives up its focus on Escape.
                 let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                let r = kit::input(ui, ("name", s.id), draft, &s.host, 240.);
+                let r = kit::sized(ui, 240., |ui| {
+                    kit::input(ui, ("name", s.id), draft, &s.host)
+                });
                 if !r.has_focus() && !r.lost_focus() && r.ctx.memory(|m| m.focused().is_none()) {
                     r.request_focus();
                 }
@@ -735,28 +737,20 @@ fn action_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn text(ui: &mut egui::Ui, label: &str, help: &str, value: &mut String, placeholder: &str) {
-    row(ui, label, help, FIELD, |ui| {
-        kit::input(ui, label, value, placeholder, FIELD);
+    kit::settings_row(ui, label, help, |ui| {
+        kit::sized(ui, FIELD, |ui| kit::input(ui, label, value, placeholder));
     });
 }
 fn secret(ui: &mut egui::Ui, label: &str, help: &str, value: &mut String, placeholder: &str) {
-    row(ui, label, help, FIELD, |ui| {
-        kit::password(ui, label, value, placeholder, FIELD);
+    kit::settings_row(ui, label, help, |ui| {
+        kit::sized(ui, FIELD, |ui| kit::password(ui, label, value, placeholder));
     });
 }
 fn port(ui: &mut egui::Ui, label: &str, value: &mut u16) {
-    row(ui, label, "", 70., |ui| {
+    kit::settings_row(ui, label, "", |ui| {
         if let Some(p) = kit::checked_field(ui, label, &value.to_string(), "", 70., kit::port) {
             *value = p;
         }
-    });
-}
-/// A settings row whose input has its full width from the first frame (a
-/// text input alone only grows into the room the row gave it last time).
-fn row(ui: &mut egui::Ui, label: &str, help: &str, width: f32, input: impl FnOnce(&mut egui::Ui)) {
-    kit::settings_row(ui, label, help, |ui| {
-        ui.set_min_width(width);
-        input(ui);
     });
 }
 

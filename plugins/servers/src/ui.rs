@@ -249,11 +249,9 @@ impl ServersPage {
         let core_ok = cx.core_status().running();
         kit::list_card(ui, |ui| {
             kit::list_header(ui, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    kit::action_cell(ui, ACTION, |_| {});
-                    cx.column_titles(ui, &COLUMNS, &mut self.sort);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add_space(CHEVRON + theme::HORIZONTAL_GAP);
+                kit::Line::new(tracks(ui)).show(ui, |cells| {
+                    cells.empty();
+                    cells.cell(|ui| {
                         ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                         if kit::sort_caption(ui, "Server", self.sort.of(NAME), false) {
                             self.sort.click(NAME);
@@ -263,6 +261,8 @@ impl ServersPage {
                             kit::caption(ui, format!("{} of {}", rows.len(), total));
                         }
                     });
+                    cells.cell(|ui| cx.column_titles(ui, &COLUMNS, &mut self.sort));
+                    cells.empty();
                 });
             });
             if rows.is_empty() {
@@ -277,13 +277,13 @@ impl ServersPage {
                 return;
             }
             // A new frame of rows: carry over whether any tag was cut.
-            let changed = ui.ctx().data_mut(|d| {
-                let (last, now) = d.get_temp_mut_or(tags_id(), (false, false));
-                let changed = *last != *now;
-                (*last, *now) = (*now, false);
-                changed
+            let dots = cx.local::<Dots>("tag-dots");
+            let Dots { last, now } = dots.get_or_default();
+            dots.set(Dots {
+                last: now,
+                now: false,
             });
-            if changed {
+            if last != now {
                 ui.ctx().request_repaint();
             }
             egui::ScrollArea::vertical()
@@ -419,30 +419,31 @@ impl ServersPage {
         let blocked = excluded.as_ref().is_some_and(|e| e.permanent);
         let mut expanded = self.expanded.contains(&s.id);
         let mut connect = None;
+        let title = Title {
+            server: s,
+            excluded: excluded.as_ref(),
+            expanded,
+            dots: cx.local("tag-dots"),
+            name_cut: cx.local(("name-cut", s.id)),
+        };
         kit::row(ui, s.id, selected, |ui, row| {
-            kit::row_line(ui, theme::ROW, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    kit::action_cell(ui, ACTION, |ui| {
+            kit::Line::new(tracks(ui))
+                .height(theme::ROW)
+                .show(ui, |cells| {
+                    let chevron = cells.cell(|ui| title.chevron(ui, row.hovered));
+                    let name = cells.cell(|ui| title.name(ui, snap));
+                    cells.cell(|ui| cx.column_cells(ui, &COLUMNS, s, blocked));
+                    cells.cell(|ui| {
                         connect = connect_button(ui, s, selected, excluded.as_ref(), core_ok);
                     });
-                    cx.column_cells(ui, &COLUMNS, s, blocked);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let title = Title {
-                            server: s,
-                            excluded: excluded.as_ref(),
-                            expanded,
-                            hovered: row.hovered,
-                        };
-                        match title.show(ui, snap) {
-                            Some(TitleClick::Toggle) => expanded = !expanded,
-                            Some(TitleClick::Connect) if !selected && !blocked && core_ok => {
-                                connect = Some(Some(s.id))
-                            }
-                            _ => {}
+                    if name.double_clicked() {
+                        if !selected && !blocked && core_ok {
+                            connect = Some(Some(s.id));
                         }
-                    });
+                    } else if chevron.clicked() || name.clicked() {
+                        expanded = !expanded;
+                    }
                 });
-            });
             if expanded {
                 details_frame(ui, cx, snap, s, &excluded);
             }
@@ -468,11 +469,7 @@ fn details_body(
     let pal = theme::palette(ui);
     ui.spacing_mut().item_spacing.y = 0.;
     // A long name is cut in the row.
-    if ui
-        .ctx()
-        .data(|d| d.get_temp(name_cut_id(s.id)))
-        .unwrap_or(false)
-    {
+    if cx.local::<bool>(("name-cut", s.id)).get_or(false) {
         kit::property(ui, "Name", &s.name);
     }
     if let Some(e) = excluded {
@@ -512,7 +509,7 @@ fn connect_button(
         // Neutral, as in the connection card: danger is for destroying data.
         let r = Button::secondary("Disconnect")
             .icon(Icon::Disconnect)
-            .width(ACTION)
+            .fill()
             .show(ui);
         return r.clicked().then_some(None);
     }
@@ -520,7 +517,7 @@ fn connect_button(
     let blocked = excluded.is_some_and(|e| e.permanent);
     let r = Button::secondary("Connect")
         .icon(Icon::Link)
-        .width(ACTION)
+        .fill()
         .enabled(!blocked && core_ok)
         .show(ui);
     let r = match excluded {
@@ -532,73 +529,47 @@ fn connect_button(
     r.clicked().then_some(Some(s.id))
 }
 
-enum TitleClick {
-    /// Chevron or name: show or hide the details.
-    Toggle,
-    /// Double click on the name.
-    Connect,
+/// The cells of a server list line: chevron, name (with its source tag),
+/// other plugins' columns, the connect button.
+fn tracks(ui: &egui::Ui) -> [kit::Track; 4] {
+    [
+        kit::Track::Fixed(CHEVRON),
+        kit::Track::Fill(40.),
+        kit::Track::Auto,
+        kit::action_track(ui, ACTION),
+    ]
 }
-/// Chevron, name and source tag of a row; an excluded server says why on
-/// hover (and in its details). One click target expands the row.
+
 enum Tag {
     None,
     Pill(f32),
     Dot,
 }
-fn name_cut_id(server: Id) -> egui::Id {
-    egui::Id::unique(("server-name-cut", server))
+
+/// Whether the rows' source tags are dots, on the last frame and so far in
+/// this one: one look for the whole list.
+#[derive(Clone, Copy, Default)]
+struct Dots {
+    last: bool,
+    now: bool,
 }
-/// Tags of the server list: (dots last frame, dots this frame).
-fn tags_id() -> egui::Id {
-    egui::Id::unique("server-tags-dots")
-}
+
+/// Chevron, name and source tag of a row; an excluded server says why on
+/// hover (and in its details). A click on either shows the details.
 struct Title<'a> {
     server: &'a Server,
     excluded: Option<&'a Exclusion>,
     expanded: bool,
-    hovered: bool,
+    dots: Local<Dots>,
+    /// The row cuts the name: the details repeat it.
+    name_cut: Local<bool>,
 }
 impl Title<'_> {
-    fn show(&self, ui: &mut egui::Ui, snap: &Snapshot) -> Option<TitleClick> {
-        let (s, pal) = (self.server, theme::palette(ui));
-        let SourceInfo { label, hue, .. } = source(snap, s.source);
-        let room = ui.available_width() - CHEVRON - 2. * theme::HORIZONTAL_GAP - 4.;
-        // The name comes first; the tag gets what is left, at most a third of
-        // the row, and shrinks to a colored dot below that. A source named
-        // like its only server (a single link) needs no tag.
-        let font = egui::FontId::proportional(theme::BODY);
-        let name_need = ui
-            .fonts_mut(|f| f.layout_no_wrap(s.name.clone(), font, pal.foreground))
-            .size()
-            .x;
-        let show_tag = label != s.name;
-        let tag_room = (room - name_need).min(room / 3.).min(240.);
-        // One look for the whole list: a tag that does not fit whole turns
-        // every row's tag into a dot (from the next frame).
-        let whole = kit::tag_width(ui, &label, f32::INFINITY);
-        let fits = whole <= tag_room;
-        let dots = ui.ctx().data_mut(|d| {
-            let (last, now) = d.get_temp_mut_or(tags_id(), (false, false));
-            *now |= show_tag && !fits;
-            *last
-        });
-        let tag = match () {
-            _ if !show_tag => Tag::None,
-            _ if fits && !dots => Tag::Pill(whole),
-            _ => Tag::Dot,
-        };
-        let tag_w = match tag {
-            Tag::None => 0.,
-            Tag::Pill(w) => w,
-            Tag::Dot => 10.,
-        };
-        let name_w = (room - tag_w).max(40.);
-        // The details repeat the name only when the row cuts it.
-        let cut = name_need > name_w;
-        ui.ctx().data_mut(|d| d.insert_temp(name_cut_id(s.id), cut));
+    fn chevron(&self, ui: &mut egui::Ui, hovered: bool) -> egui::Response {
+        let pal = theme::palette(ui);
         let (rect, chevron) =
             ui.allocate_exact_size(egui::vec2(CHEVRON, theme::CONTROL), egui::Sense::click());
-        let ink = if chevron.hovered() || self.hovered {
+        let ink = if chevron.hovered() || hovered {
             pal.muted
         } else {
             pal.faint
@@ -612,37 +583,63 @@ impl Title<'_> {
         chevron.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Button, true, self.expanded, "Details")
         });
-        let name_line = |ui: &mut egui::Ui| {
-            let layout = egui::Layout::left_to_right(egui::Align::Center);
-            let name =
-                ui.allocate_ui_with_layout(egui::vec2(name_w, theme::CONTROL), layout, |ui| {
-                    ui.set_max_width(name_w);
-                    // Only a filter's block greys the name; a failed test is
-                    // said by the Rating and may be wrong.
-                    if self.excluded.is_some_and(|e| e.permanent) {
-                        ui.visuals_mut().override_text_color = Some(pal.muted);
-                    }
-                    kit::label(ui, &s.name, egui::FontId::proportional(theme::BODY), true)
-                });
-            match tag {
-                Tag::None => {}
-                Tag::Pill(w) => drop(source_tag(ui, snap, s.source, w)),
-                Tag::Dot => drop(kit::tag_dot(ui, hue).on_hover_text(&label)),
-            }
-            name.inner
+        chevron
+    }
+    /// The name first; the source tag gets what is left, at most a third of
+    /// the cell, and is a colored dot below that. A source named like its
+    /// only server (a single link) needs no tag.
+    fn name(&self, ui: &mut egui::Ui, snap: &Snapshot) -> egui::Response {
+        let (s, pal) = (self.server, theme::palette(ui));
+        let SourceInfo { label, hue, .. } = source(snap, s.source);
+        let room = ui.available_width();
+        let font = egui::FontId::proportional(theme::BODY);
+        let name_need = ui
+            .fonts_mut(|f| f.layout_no_wrap(s.name.clone(), font.clone(), pal.foreground))
+            .size()
+            .x;
+        let show_tag = label != s.name;
+        let tag_room = (room - name_need - theme::HORIZONTAL_GAP)
+            .min(room / 3.)
+            .min(240.);
+        // A tag that does not fit whole turns every row's tag into a dot
+        // (from the next frame).
+        let whole = kit::tag_width(ui, &label, f32::INFINITY);
+        let fits = whole <= tag_room;
+        let mut dots = self.dots.get_or_default();
+        dots.now |= show_tag && !fits;
+        self.dots.set(dots);
+        let tag = match () {
+            _ if !show_tag => Tag::None,
+            _ if fits && !dots.last => Tag::Pill(whole),
+            _ => Tag::Dot,
         };
-        let name = name_line(ui);
+        let tag_w = match tag {
+            Tag::None => 0.,
+            Tag::Pill(w) => w + theme::HORIZONTAL_GAP,
+            Tag::Dot => 10. + theme::HORIZONTAL_GAP,
+        };
+        // The tag follows the name; the name is cut first.
+        let name = ui
+            .scope(|ui| {
+                ui.set_max_width((room - tag_w).max(40.));
+                self.name_cut.set(name_need > ui.available_width());
+                // Only a filter's block greys the name; a failed test is
+                // said by the Rating and may be wrong.
+                if self.excluded.is_some_and(|e| e.permanent) {
+                    ui.visuals_mut().override_text_color = Some(pal.muted);
+                }
+                kit::label(ui, &s.name, font, true)
+            })
+            .inner;
+        match tag {
+            Tag::None => {}
+            Tag::Pill(w) => drop(source_tag(ui, snap, s.source, w)),
+            Tag::Dot => drop(kit::tag_dot(ui, hue).on_hover_text(&label)),
+        }
         // A failed test shows in Rating; a name filter's pattern only here.
-        let name = match self.excluded {
+        match self.excluded {
             Some(e) if e.permanent => name.on_hover_text(&e.reason),
             _ => name,
-        };
-        if name.double_clicked() {
-            Some(TitleClick::Connect)
-        } else if chevron.clicked() || name.clicked() {
-            Some(TitleClick::Toggle)
-        } else {
-            None
         }
     }
 }
@@ -656,20 +653,24 @@ fn details_frame(
     excluded: &Option<Exclusion>,
 ) {
     let pal = theme::palette(ui);
-    ui.horizontal(|ui| {
-        ui.add_space(CHEVRON + theme::HORIZONTAL_GAP);
-        egui::Frame::NONE
-            .fill(if pal.dark { pal.background } else { pal.hover })
-            .stroke(egui::Stroke::new(1_f32, pal.border))
-            .corner_radius(theme::RADIUS_CONTROL)
-            .inner_margin(egui::Margin::symmetric(
-                theme::INSET as i8,
-                theme::SPACE_M as i8,
-            ))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width() - theme::SPACE_S);
-                ui.vertical(|ui| details_body(ui, cx, snap, s, excluded));
-            });
-    });
+    // Under the name, past the chevron.
+    egui::Frame::NONE
+        .fill(if pal.dark { pal.background } else { pal.hover })
+        .stroke(egui::Stroke::new(1_f32, pal.border))
+        .corner_radius(theme::RADIUS_CONTROL)
+        .outer_margin(egui::Margin {
+            left: (CHEVRON + theme::HORIZONTAL_GAP) as i8,
+            right: theme::SPACE_S as i8,
+            top: 0,
+            bottom: 0,
+        })
+        .inner_margin(egui::Margin::symmetric(
+            theme::INSET as i8,
+            theme::SPACE_M as i8,
+        ))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            details_body(ui, cx, snap, s, excluded);
+        });
     ui.add_space(theme::SPACE_M);
 }

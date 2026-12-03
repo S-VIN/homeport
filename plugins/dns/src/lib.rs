@@ -182,8 +182,8 @@ fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
                 domain: String::new(),
                 ip: String::new(),
             },
-            |ui, h, width| {
-                kit::Fields::new(width)
+            |ui, h| {
+                kit::Fields::new()
                     .input("domain", &mut h.domain, "example.com")
                     .help("*.example.com matches subdomains")
                     .input("ip", &mut h.ip, "192.168.1.10")

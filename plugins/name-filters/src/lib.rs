@@ -118,15 +118,9 @@ fn page(ui: &mut egui::Ui, cx: &mut UiCx) {
                 id: Id::random(),
                 pattern: String::new(),
             },
-            |ui, f, width| {
-                let r = kit::input(
-                    ui,
-                    "pattern",
-                    &mut f.pattern,
-                    "Name pattern, e.g. *test*",
-                    width,
-                )
-                .on_hover_text("Matches the whole name; * matches any text. Case is ignored.");
+            |ui, f| {
+                let r = kit::input(ui, "pattern", &mut f.pattern, "Name pattern, e.g. *test*")
+                    .on_hover_text("Matches the whole name; * matches any text. Case is ignored.");
                 kit::submitted(ui, &r) && !f.pattern.trim().is_empty()
             },
         )

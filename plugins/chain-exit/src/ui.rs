@@ -153,13 +153,12 @@ fn exits(ui: &mut egui::Ui, cx: &mut UiCx) {
         .add_form(
             "Add exit server",
             || Exit::new(""),
-            |ui, e, width| {
+            |ui, e| {
                 let r = kit::input(
                     ui,
                     "link",
                     &mut e.link,
                     "Exit server link (vless://, hysteria2://, WireGuard…)",
-                    width,
                 );
                 kit::submitted(ui, &r) && !e.link.trim().is_empty()
             },

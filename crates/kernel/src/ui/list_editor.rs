@@ -2,11 +2,11 @@
 //! add bar, a list card with column captions, inline edit (Enter/blur saves,
 //! Esc discards), reorder, delete, drafts that survive errors and
 //! "Saving…/Saved" feedback. Row actions stay faint until the row is hovered.
-use super::UiCx;
+use super::{Local, UiCx};
 use crate::{
     Id, Record, State,
     columns::Columns,
-    kit::{self, Emphasis, Icon, Tone, theme},
+    kit::{self, Emphasis, Icon, Line, Tone, Track, theme},
     list::{Add, Edit, Move, Remove, Save},
 };
 use egui::{Color32, Ui};
@@ -16,7 +16,7 @@ type Lens<T> = fn(&mut T) -> &mut String;
 /// A column of a [`ListEditor`] row: one field of the item.
 pub struct Field<'s, T> {
     title: &'s str,
-    /// `None` takes the remaining width.
+    /// `None` shares the room the other columns leave.
     width: Option<f32>,
     /// Right-align the caption and content (numbers).
     right: bool,
@@ -126,7 +126,7 @@ impl<'s, T: 's> Field<'s, T> {
     }
 }
 
-type Fields<'s, T> = Box<dyn FnMut(&mut Ui, &mut T, f32) -> bool + 's>;
+type Fields<'s, T> = Box<dyn FnMut(&mut Ui, &mut T) -> bool + 's>;
 type Subtitle<'s, T> = Box<dyn Fn(&[T], usize) -> Option<(String, Tone)> + 's>;
 type Leading<'s, T> = (&'s str, f32, Box<dyn Fn(&mut Ui, &mut UiCx, &T) + 's>);
 
@@ -142,6 +142,10 @@ pub struct ListEditor<'s, T: Record> {
     headers: bool,
     added: Option<&'static Columns<T>>,
 }
+
+/// The main column keeps at least this much before the fixed-width columns
+/// move to a line below.
+const MIN_FILL: f32 = 160.;
 
 impl<'s, T: Record> ListEditor<'s, T> {
     pub fn new(state: &'static State<Vec<T>>) -> Self {
@@ -168,13 +172,14 @@ impl<'s, T: Record> ListEditor<'s, T> {
         self.added = Some(list);
         self
     }
-    /// Add bar above the list. `fields` draws inputs for the draft into the given
-    /// width and returns true on Enter.
+    /// Add bar above the list. `fields` draws inputs for the draft (they fill
+    /// the room the Add button leaves, e.g. with `kit::Fields`) and returns
+    /// true on Enter.
     pub fn add_form(
         mut self,
         label: &'s str,
         new: impl Fn() -> T + 's,
-        fields: impl FnMut(&mut Ui, &mut T, f32) -> bool + 's,
+        fields: impl FnMut(&mut Ui, &mut T) -> bool + 's,
     ) -> Self {
         self.add = Some((label, Box::new(new), Box::new(fields)));
         self
@@ -219,6 +224,15 @@ impl<'s, T: Record> ListEditor<'s, T> {
         self
     }
 
+    /// State of this list's editor in the session.
+    fn local<V: Clone + Send + Sync + 'static>(
+        &self,
+        cx: &UiCx,
+        key: impl std::hash::Hash + std::fmt::Debug,
+    ) -> Local<V> {
+        cx.local(("list-editor", self.state.name, key))
+    }
+
     pub fn show(mut self, ui: &mut Ui, cx: &mut UiCx) {
         for c in self.added.map_or(Vec::new(), |list| cx.added(ui, list)) {
             let cell = c.cell.clone();
@@ -229,24 +243,20 @@ impl<'s, T: Record> ListEditor<'s, T> {
             );
             self.columns.push(column.right());
         }
-        let list = egui::Id::unique(("list", self.state.name));
-        let editing_id = list.with("editing");
-        let mut editing: Option<Id> = ui.data(|d| d.get_temp(editing_id)).flatten();
+        let open = self.local::<Option<Id>>(cx, "editing");
+        let mut editing = open.get().flatten();
         if ui.input(|i| i.key_pressed(egui::Key::Escape))
             && let Some(id) = editing.take()
         {
             // A closed editor takes its error with it.
-            ui.data_mut(|d| d.remove::<String>(list.with(("error", id))));
+            self.local::<String>(cx, ("error", id)).clear();
         }
-        self.add_bar(ui, cx, list);
+        self.add_bar(ui, cx);
         let rows = cx.get(self.state);
         kit::list_card(ui, |ui| {
-            // Rows sit inside `kit::row`'s inset; header and rows share one layout.
-            let width = ui.available_width() - 2. * (theme::INSET - theme::SPACE_S);
-            let layout = self.layout(width, kit::phone(ui));
             if self.headers && !rows.is_empty() && self.columns.iter().any(|c| !c.title.is_empty())
             {
-                self.header(ui, &layout);
+                kit::list_header(ui, |ui| self.header(ui));
             }
             if rows.is_empty() {
                 if let Some((icon, title, next)) = self.empty {
@@ -264,126 +274,100 @@ impl<'s, T: Record> ListEditor<'s, T> {
                             index,
                             len: rows.len(),
                             id: item.id(),
-                            list,
                             editing: editing == Some(item.id()),
+                            phone: kit::phone(ui),
                             subtitle: self.subtitle.as_ref().and_then(|f| f(&rows, index)),
                         };
-                        self.row(ui, cx, &row, &layout, &mut editing);
+                        self.row(ui, cx, &row, &mut editing);
                     }
                 });
         });
-        ui.data_mut(|d| d.insert_temp(editing_id, editing));
+        open.set(editing);
     }
 
-    fn add_bar(&mut self, ui: &mut Ui, cx: &mut UiCx, list: egui::Id) {
+    fn add_bar(&mut self, ui: &mut Ui, cx: &mut UiCx) {
+        let draft_state = self.local::<T>(cx, "new");
+        let error_state = self.local::<String>(cx, "add-error");
         let Some((label, new, fields)) = &mut self.add else {
             return;
         };
-        let draft_id = list.with("new");
-        let error_id = list.with("add-error");
-        let mut draft: T = ui.data(|d| d.get_temp(draft_id)).unwrap_or_else(&**new);
+        let mut draft: T = draft_state.get().unwrap_or_else(&**new);
         let key = (self.state.name, "add");
         match cx.outcome(key) {
             Some(Ok(())) => draft = new(),
-            Some(Err(e)) => ui.data_mut(|d| {
-                d.insert_temp(error_id, e);
-            }),
+            Some(Err(e)) => error_state.set(e),
             None => {}
         }
-        let error = ui.data(|d| d.get_temp::<String>(error_id));
+        let error = error_state.get();
         let before = draft.clone();
         let (button, run) = self.add_action.take().unzip();
-        let (add, secondary) = kit::add_bar(ui, label, !cx.pending(key), button, |ui, width| {
-            kit::invalid_scope(ui, error.as_deref(), |ui| fields(ui, &mut draft, width))
+        let (add, secondary) = kit::add_bar(ui, label, !cx.pending(key), button, |ui| {
+            kit::invalid_scope(ui, error.as_deref(), |ui| fields(ui, &mut draft))
         });
         if let Some(run) = run.filter(|_| secondary) {
             run(cx);
         }
         // The error is about what was submitted: editing the draft clears it.
         if add || draft != before {
-            ui.data_mut(|d| d.remove::<String>(error_id));
+            error_state.clear();
         }
         if add {
             cx.submit(key, Add::new(self.state, draft.clone()));
         }
-        ui.data_mut(|d| d.insert_temp(draft_id, draft));
+        draft_state.set(draft);
     }
 
-    /// Column widths for rows `width` wide. Text columns of fixed width give
-    /// up to half of it first; narrower rows put the fixed-width columns on a
-    /// second line, so the main column keeps at least `MIN_FILL`: plugins
-    /// don't plan for screen sizes.
-    fn layout(&self, width: f32, phone: bool) -> Layout {
-        const MIN_FILL: f32 = 160.;
-        let gap = theme::HORIZONTAL_GAP;
-        let fills = self
-            .columns
-            .iter()
-            .filter(|c| c.width.is_none())
-            .count()
-            .max(1) as f32;
-        let fixed: f32 = self
-            .columns
-            .iter()
-            .filter_map(|c| c.width)
-            .map(|w| w + gap)
-            .sum();
-        // Truncated text reads fine narrower; widgets and buttons do not.
-        let text = |c: &Field<'_, T>| matches!(c.kind, Kind::Text { .. } | Kind::Edit { .. });
-        let elastic: f32 = (self.columns.iter())
-            .filter(|c| text(c))
-            .filter_map(|c| c.width)
-            .sum();
-        let widths = |fill: f32, extra: f32| -> Vec<f32> {
-            let k = if elastic > 0. {
-                1. + extra / elastic
-            } else {
-                1.
-            };
-            (self.columns.iter())
-                .map(|c| match c.width {
-                    None => fill,
-                    Some(w) if text(c) => w * k,
-                    Some(w) => w,
-                })
-                .collect()
-        };
-        let leading = self.leading_width();
-        let avail = width - leading - self.actions_width(phone) - gap;
-        let short = MIN_FILL * fills - (avail - fixed);
-        if fixed == 0. || short <= 0. {
-            return Layout {
-                stacked: false,
-                widths: widths(((avail - fixed) / fills).max(40.), 0.),
-            };
-        }
-        if short <= elastic / 2. {
-            return Layout {
-                stacked: false,
-                widths: widths(MIN_FILL, -short),
-            };
-        }
-        // The second line spans the row under the marker and has no actions:
-        // text columns take the room left, all shrink when there is none.
-        let room = width - leading - fixed;
-        let mut widths = widths((avail / fills).max(40.), room.max(0.));
-        if room < 0. {
-            let scale = (width - leading) / fixed;
-            for (w, c) in widths.iter_mut().zip(&self.columns) {
-                if c.width.is_some() {
-                    *w *= scale;
-                }
-            }
-        }
-        Layout {
-            stacked: true,
-            widths,
-        }
+    /// Whether the fixed-width columns wrap to a line below: the main column
+    /// would get less than [`MIN_FILL`] even with text columns cut to half.
+    fn stacked(&self, ui: &Ui) -> bool {
+        let tracks = self.tracks(ui, |c| match c.width {
+            None => Track::Fill(MIN_FILL),
+            Some(w) if c.is_text() => Track::Shrink(w),
+            Some(w) => Track::Fixed(w),
+        });
+        !kit::fits(ui, &tracks)
     }
-    fn leading_width(&self) -> f32 {
-        self.leading
-            .as_ref()
-            .map_or(0., |(_, w, _)| w + theme::HORIZONTAL_GAP)
+    /// Tracks of the main line: the marker, the columns `column` sizes and the actions.
+    fn tracks(&self, ui: &Ui, column: impl Fn(&Field<'_, T>) -> Track) -> Vec<Track> {
+        let leading = self.leading.as_ref().map(|(_, w, _)| Track::Fixed(*w));
+        let actions = Track::Fixed(self.actions_width(kit::phone(ui)));
+        (leading.into_iter())
+            .chain(self.columns.iter().map(column))
+            .chain([actions])
+            .collect()
+    }
+    /// The main line: without the columns that `stacked` moves below.
+    fn main_tracks(&self, ui: &Ui, stacked: bool) -> Vec<Track> {
+        let leading = self.leading.as_ref().map(|(_, w, _)| Track::Fixed(*w));
+        let actions = Track::Fixed(self.actions_width(kit::phone(ui)));
+        let columns = (self.columns.iter())
+            .filter(|c| on(c, Line_::Main, stacked))
+            .map(|c| match c.width {
+                // On one line, text columns give way before it gets narrower.
+                None if !stacked => Track::Fill(MIN_FILL),
+                None => Track::Fill(0.),
+                Some(w) if c.is_text() => Track::Shrink(w),
+                Some(w) => Track::Fixed(w),
+            });
+        (leading.into_iter())
+            .chain(columns)
+            .chain([actions])
+            .collect()
+    }
+    /// The line below a stacked row: under the marker, text columns share the
+    /// row and controls keep their width at its right edge.
+    fn below_tracks(&self) -> Vec<Track> {
+        let leading = self.leading.as_ref().map(|(_, w, _)| Track::Fixed(*w));
+        let below = self.columns.iter().filter(|c| on(c, Line_::Below, true));
+        let text = below.clone().any(|c| c.is_text());
+        let columns = below.map(|c| match c.width {
+            Some(_) if c.is_text() => Track::Fill(0.),
+            Some(w) => Track::Fixed(w),
+            None => Track::Fill(0.),
+        });
+        // Without text to stretch, an empty cell pushes the controls right.
+        let spacer = (!text).then_some(Track::Fill(0.));
+        (leading.into_iter()).chain(spacer).chain(columns).collect()
     }
     /// Row actions sit edge to edge: order arrows, edit, delete; on a phone
     /// one button opens them as a menu.
@@ -441,63 +425,49 @@ impl<'s, T: Record> ListEditor<'s, T> {
             .any(|c| matches!(c.kind, Kind::Edit { .. }))
     }
 
-    fn header(&self, ui: &mut Ui, layout: &Layout) {
-        kit::list_header(ui, |ui| {
-            match &self.leading {
-                Some((title, width, _)) if !title.is_empty() => {
-                    kit::cell(ui, *width, |ui| kit::caption(ui, *title));
-                }
-                // Like a row's marker and the gap after it (`add_space` adds no gap).
-                _ => ui.add_space(self.leading_width()),
+    fn header(&self, ui: &mut Ui) {
+        let stacked = self.stacked(ui);
+        Line::new(self.main_tracks(ui, stacked)).show(ui, |cells| {
+            if let Some((title, _, _)) = &self.leading {
+                cells.cell(|ui| kit::caption(ui, *title));
             }
-            for (i, c) in
-                (self.columns.iter().enumerate()).filter(|(_, c)| layout.on(c, Line::Main))
-            {
-                let width = layout.width(i);
+            for c in self.columns.iter().filter(|c| on(c, Line_::Main, stacked)) {
                 if c.right {
-                    kit::cell_right(ui, width, |ui| kit::caption(ui, c.title));
+                    cells.right(|ui| kit::caption(ui, c.title));
                 } else {
-                    kit::cell(ui, width, |ui| kit::caption(ui, c.title));
+                    cells.cell(|ui| kit::caption(ui, c.title));
                 }
             }
+            cells.empty();
         });
     }
 
-    fn row(
-        &self,
-        ui: &mut Ui,
-        cx: &mut UiCx,
-        row: &RowView<'_, T>,
-        layout: &Layout,
-        editing: &mut Option<Id>,
-    ) {
+    fn row(&self, ui: &mut Ui, cx: &mut UiCx, row: &RowView<'_, T>, editing: &mut Option<Id>) {
         let (id, item) = (row.id, row.item);
         let key = (self.state.name, id);
-        let draft_id = row.list.with(("draft", id));
-        let error_id = row.list.with(("error", id));
-        let close_id = row.list.with(("close", id));
+        let draft_state = self.local::<T>(cx, ("draft", id));
+        let error = self.local::<String>(cx, ("error", id));
+        let close = self.local::<bool>(cx, ("close", id));
         let mut draft: T = if row.editing {
-            ui.data(|d| d.get_temp(draft_id))
-                .unwrap_or_else(|| item.clone())
+            draft_state.get().unwrap_or_else(|| item.clone())
         } else {
             item.clone()
         };
         match cx.outcome(key) {
             Some(Ok(())) => {
-                ui.data_mut(|d| d.remove::<String>(error_id));
-                if ui
-                    .data_mut(|d| d.remove_temp::<bool>(close_id))
-                    .unwrap_or(false)
-                {
+                error.clear();
+                if close.take().unwrap_or(false) {
                     *editing = None;
                 }
                 draft = item.clone();
             }
-            Some(Err(e)) => ui.data_mut(|d| {
-                d.insert_temp(error_id, e);
-            }),
+            Some(Err(e)) => error.set(e),
             None => {}
         }
+        let field = EditField {
+            error: error.get(),
+            focus: self.local::<bool>(cx, ("focus", id)),
+        };
         let mut save = false;
         ui.push_id(id, |ui| {
             kit::row(ui, id, false, |ui, hover| {
@@ -506,37 +476,67 @@ impl<'s, T: Record> ListEditor<'s, T> {
                 } else {
                     Emphasis::Quiet
                 };
-                let lines = self.subtitle_lines(ui, row, layout);
-                let two_lines = lines > 0;
-                let height = [theme::ROW, 44., 58.][lines];
+                let stacked = self.stacked(ui);
+                // Lines of the subtitle, as measured on the last frame.
+                let lines_state = self.local::<usize>(cx, ("subtitle-lines", id));
+                let lines = match &row.subtitle {
+                    Some(_) if !row.editing => lines_state.get().unwrap_or(1),
+                    _ => 0,
+                };
+                let height = [theme::ROW, 44., 58.][lines.min(2)];
                 ui.add_enabled_ui(!cx.pending(key), |ui| {
-                    kit::row_line(ui, height, |ui| {
-                        self.marker(ui, cx, row, two_lines);
-                        self.cells(ui, cx, row, &mut draft, &mut save, layout, Line::Main);
-                        let (edit, act) = self.actions(ui, row, emphasis);
-                        if let Some(up) = act.moved {
-                            cx.submit(key, Move::new(self.state, id, up));
-                        }
-                        {
-                            if edit {
-                                if !row.editing {
-                                    *editing = Some(id);
-                                    draft = item.clone();
-                                    ui.data_mut(|d| {
-                                        d.insert_temp(row.list.with(("focus", id)), true)
+                    Line::new(self.main_tracks(ui, stacked))
+                        .height(height)
+                        .show(ui, |cells| {
+                            if let Some((_, _, f)) = &self.leading {
+                                if lines > 0 {
+                                    // Beside the first line of text.
+                                    cells.top(|ui| {
+                                        ui.add_space(10.);
+                                        f(ui, cx, item)
                                     });
-                                } else if &draft != item {
-                                    save = true;
-                                    ui.data_mut(|d| d.insert_temp(close_id, true));
                                 } else {
-                                    *editing = None;
+                                    cells.cell(|ui| f(ui, cx, item));
                                 }
                             }
-                        }
-                        if act.removed {
-                            cx.submit(key, Remove::new(self.state, id));
-                        }
-                    });
+                            for (ci, c) in self.columns.iter().enumerate() {
+                                if on(c, Line_::Main, stacked) {
+                                    let subtitle = (ci == 0 && lines > 0)
+                                        .then_some(row.subtitle.as_ref())
+                                        .flatten();
+                                    let measured = self.cell(
+                                        cells, cx, row, c, &mut draft, &mut save, &field, subtitle,
+                                    );
+                                    if let Some(n) = measured
+                                        && n != lines
+                                    {
+                                        lines_state.set(n);
+                                        cx.s.ctx.request_discard("list subtitle lines");
+                                    }
+                                }
+                            }
+                            cells.cell(|ui| {
+                                let (edit, act) = self.actions(ui, row, emphasis);
+                                if let Some(up) = act.moved {
+                                    cx.submit(key, Move::new(self.state, id, up));
+                                }
+                                if edit {
+                                    if !row.editing {
+                                        *editing = Some(id);
+                                        draft = item.clone();
+                                        field.focus.set(true);
+                                    } else if &draft != item {
+                                        save = true;
+                                        close.set(true);
+                                    } else {
+                                        *editing = None;
+                                    }
+                                }
+                                if act.removed {
+                                    cx.submit(key, Remove::new(self.state, id));
+                                }
+                            });
+                        });
                     if row.editing && kit::phone(ui) {
                         // A phone row is too narrow for a field: each gets a full line.
                         for c in &self.columns {
@@ -544,38 +544,45 @@ impl<'s, T: Record> ListEditor<'s, T> {
                                 lens, placeholder, ..
                             } = &c.kind
                             {
-                                kit::row_line(ui, theme::CONTROL, |ui| {
-                                    ui.add_space(self.leading_width());
-                                    let width = ui.available_width() - theme::SPACE_S;
-                                    let text = lens(&mut draft);
-                                    edit_field(
-                                        ui,
-                                        row,
-                                        c.title,
-                                        text,
-                                        placeholder,
-                                        width,
-                                        &mut save,
-                                    );
+                                let leading =
+                                    self.leading.as_ref().map(|(_, w, _)| Track::Fixed(*w));
+                                let tracks: Vec<Track> =
+                                    leading.into_iter().chain([Track::Fill(0.)]).collect();
+                                Line::new(tracks).show(ui, |cells| {
+                                    if leading.is_some() {
+                                        cells.empty();
+                                    }
+                                    cells.cell(|ui| {
+                                        field.show(
+                                            ui,
+                                            c.title,
+                                            lens(&mut draft),
+                                            placeholder,
+                                            &mut save,
+                                        )
+                                    });
                                 });
                             }
                         }
                         ui.add_space(4.);
                     }
-                    if layout.stacked {
+                    if stacked {
                         // Tucked under the first line; the gap below separates rows.
                         ui.add_space(-4.);
-                        // At the row's right edge, where the main line's actions end.
-                        let below: f32 = self
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| layout.on(c, Line::Below))
-                            .map(|(i, _)| layout.width(i) + theme::HORIZONTAL_GAP)
-                            .sum();
-                        kit::row_line(ui, theme::CONTROL, |ui| {
-                            ui.add_space((ui.available_width() - below).max(self.leading_width()));
-                            self.cells(ui, cx, row, &mut draft, &mut save, layout, Line::Below);
+                        Line::new(self.below_tracks()).show(ui, |cells| {
+                            if self.leading.is_some() {
+                                cells.empty();
+                            }
+                            if !self
+                                .columns
+                                .iter()
+                                .any(|c| on(c, Line_::Below, true) && c.is_text())
+                            {
+                                cells.empty();
+                            }
+                            for c in self.columns.iter().filter(|c| on(c, Line_::Below, true)) {
+                                self.cell(cells, cx, row, c, &mut draft, &mut save, &field, None);
+                            }
                         });
                         ui.add_space(8.);
                     }
@@ -584,20 +591,17 @@ impl<'s, T: Record> ListEditor<'s, T> {
         });
         if save && !self.save_edits(cx, row, &mut draft) {
             // Nothing changed: leave the editor if that was asked.
-            if ui
-                .data_mut(|d| d.remove_temp::<bool>(close_id))
-                .unwrap_or(false)
-            {
+            if close.take().unwrap_or(false) {
                 *editing = None;
             }
         }
         if *editing == Some(id) {
-            ui.data_mut(|d| d.insert_temp(draft_id, draft));
+            draft_state.set(draft);
         } else {
-            ui.data_mut(|d| d.remove::<T>(draft_id));
+            draft_state.clear();
             if row.editing {
                 // A closed editor takes its error with it.
-                ui.data_mut(|d| d.remove::<String>(error_id));
+                error.clear();
             }
         }
     }
@@ -630,163 +634,144 @@ impl<'s, T: Record> ListEditor<'s, T> {
         true
     }
 
-    /// Lines of a row's subtitle (0: none). On a phone, which has no hover to
-    /// read a cut text, a long one takes two.
-    fn subtitle_lines(&self, ui: &Ui, row: &RowView<'_, T>, layout: &Layout) -> usize {
-        let Some((text, _)) = row.subtitle.as_ref().filter(|_| !row.editing) else {
-            return 0;
-        };
-        let long = || {
-            let font = egui::FontId::proportional(theme::SMALL);
-            let galley =
-                ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font, egui::Color32::WHITE));
-            galley.size().x > layout.width(0)
-        };
-        if kit::phone(ui) && !self.columns.is_empty() && long() {
-            2
-        } else {
-            1
-        }
-    }
-    fn marker(&self, ui: &mut Ui, cx: &mut UiCx, row: &RowView<'_, T>, two_lines: bool) {
-        let Some((_, width, f)) = &self.leading else {
-            return;
-        };
-        if two_lines {
-            // Align the marker with the first line.
-            ui.allocate_ui_with_layout(
-                egui::vec2(*width, 40.),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(*width);
-                    ui.add_space(8.);
-                    f(ui, cx, row.item);
-                },
-            );
-        } else {
-            kit::cell(ui, *width, |ui| f(ui, cx, row.item));
-        }
-    }
-
-    /// The cells of one line of a row: the main line or, on narrow rows, the
-    /// line below it with the fixed-width columns.
+    /// One cell of a row. The first column carries the `subtitle` under its
+    /// text; returns how many lines the subtitle needs in this cell (a long
+    /// one takes two on a phone, which has no hover to read a cut text).
     #[allow(clippy::too_many_arguments)]
-    fn cells(
+    fn cell(
         &self,
-        ui: &mut Ui,
+        cells: &mut kit::Cells<'_, '_, '_>,
         cx: &mut UiCx,
         row: &RowView<'_, T>,
+        c: &Field<'s, T>,
         draft: &mut T,
         save: &mut bool,
-        layout: &Layout,
-        line: Line,
-    ) {
+        field: &EditField,
+        subtitle: Option<&(String, Tone)>,
+    ) -> Option<usize> {
         let item = row.item;
-        let lines = self.subtitle_lines(ui, row, layout);
-        for (ci, c) in self
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| layout.on(c, line))
-        {
-            let width = layout.width(ci);
-            // The subtitle lives under the first column's text.
-            let text_cell = |ui: &mut Ui, draw: &dyn Fn(&mut Ui)| match &row.subtitle {
-                Some((text, tone)) if ci == 0 && lines > 0 => {
+        let text_cell =
+            |cells: &mut kit::Cells<'_, '_, '_>, draw: &dyn Fn(&mut Ui)| -> Option<usize> {
+                let Some((text, tone)) = subtitle else {
+                    if c.right {
+                        cells.right(draw);
+                    } else {
+                        cells.cell(draw);
+                    }
+                    return None;
+                };
+                Some(cells.top(|ui| {
                     let ink = theme::palette(ui).tone(*tone);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, if lines > 1 { 54. } else { 40. }),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(width);
-                            ui.spacing_mut().item_spacing.y = 2.;
-                            ui.add_space(3.);
-                            draw(ui);
-                            let small = egui::RichText::new(text).size(theme::SMALL).color(ink);
-                            if lines > 1 {
-                                let mut job = egui::text::LayoutJob::single_section(
-                                    text.clone(),
-                                    egui::TextFormat::simple(
-                                        egui::FontId::proportional(theme::SMALL),
-                                        ink,
-                                    ),
-                                );
-                                job.wrap.max_width = width;
-                                job.wrap.max_rows = 2;
-                                ui.label(job);
-                            } else {
-                                kit::truncated(ui, small, None);
-                            }
-                        },
-                    );
-                }
-                _ if c.right => kit::cell_right(ui, width, draw),
-                _ => kit::cell(ui, width, draw),
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.add_space(5.);
+                    draw(ui);
+                    let font = egui::FontId::proportional(theme::SMALL);
+                    let width = ui.available_width();
+                    let long = ui
+                        .fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), ink))
+                        .size()
+                        .x
+                        > width;
+                    if kit::phone(ui) && long {
+                        let mut job = egui::text::LayoutJob::single_section(
+                            text.clone(),
+                            egui::TextFormat::simple(font, ink),
+                        );
+                        job.wrap.max_width = width;
+                        job.wrap.max_rows = 2;
+                        ui.label(job);
+                        2
+                    } else {
+                        kit::truncated(
+                            ui,
+                            egui::RichText::new(text).size(theme::SMALL).color(ink),
+                            None,
+                        );
+                        1
+                    }
+                }))
             };
-            match &c.kind {
-                Kind::Text { text, color } => text_cell(ui, &|ui| {
-                    let mut t = egui::RichText::new(text(item));
-                    if let Some(color) = color {
-                        t = t.color(color(ui, item));
-                    }
-                    kit::truncated(ui, t, None);
-                }),
-                Kind::Edit {
-                    lens, placeholder, ..
-                } if row.editing && !kit::phone(ui) => {
-                    edit_field(ui, row, c.title, lens(draft), placeholder, width, save);
+        match &c.kind {
+            Kind::Text { text, color } => text_cell(cells, &|ui| {
+                let mut t = egui::RichText::new(text(item));
+                if let Some(color) = color {
+                    t = t.color(color(ui, item));
                 }
-                Kind::Edit {
-                    lens,
-                    display,
-                    color,
-                    ..
-                } => text_cell(ui, &|ui| {
-                    let shown = display
-                        .as_ref()
-                        .map_or_else(|| lens(&mut item.clone()).clone(), |f| f(item));
-                    let mut t = egui::RichText::new(&shown).color(theme::palette(ui).foreground);
-                    if let Some(color) = color {
-                        t = t.color(color(ui, item));
-                    }
-                    kit::truncated(ui, t, None);
-                }),
-                Kind::Widget(f) => {
-                    // Applied to the stored item at once, independent of the text draft.
-                    let mut fresh = item.clone();
-                    if kit::cell(ui, width, |ui| f(ui, &mut fresh)) && fresh != *item {
-                        cx.submit((self.state.name, row.id), Save::new(self.state, fresh));
-                    }
+                kit::truncated(ui, t, None);
+            }),
+            Kind::Edit {
+                lens, placeholder, ..
+            } if row.editing && !row.phone => {
+                cells.cell(|ui| field.show(ui, c.title, lens(draft), placeholder, save));
+                None
+            }
+            Kind::Edit {
+                lens,
+                display,
+                color,
+                ..
+            } => text_cell(cells, &|ui| {
+                let shown = display
+                    .as_ref()
+                    .map_or_else(|| lens(&mut item.clone()).clone(), |f| f(item));
+                let mut t = egui::RichText::new(&shown).color(theme::palette(ui).foreground);
+                if let Some(color) = color {
+                    t = t.color(color(ui, item));
                 }
-                Kind::Custom(f) if c.right => kit::cell_right(ui, width, |ui| f(ui, cx, item)),
-                Kind::Custom(f) => kit::cell(ui, width, |ui| f(ui, cx, item)),
+                kit::truncated(ui, t, None);
+            }),
+            Kind::Widget(f) => {
+                // Applied to the stored item at once, independent of the text draft.
+                let mut fresh = item.clone();
+                if cells.cell(|ui| f(ui, &mut fresh)) && fresh != *item {
+                    cx.submit((self.state.name, row.id), Save::new(self.state, fresh));
+                }
+                None
+            }
+            Kind::Custom(f) if c.right => {
+                cells.right(|ui| f(ui, cx, item));
+                None
+            }
+            Kind::Custom(f) => {
+                cells.cell(|ui| f(ui, cx, item));
+                None
             }
         }
     }
 }
 
 /// The text field of a row being edited: Enter or leaving it saves.
-fn edit_field<T>(
-    ui: &mut Ui,
-    row: &RowView<'_, T>,
-    title: &str,
-    text: &mut String,
-    placeholder: &str,
-    width: f32,
-    save: &mut bool,
-) {
-    let error = ui.data(|d| d.get_temp::<String>(row.list.with(("error", row.id))));
-    let r = kit::invalid_scope(ui, error.as_deref(), |ui| {
-        kit::input(ui, title, text, placeholder, width)
-    })
-    .on_hover_text("Enter or leave the field to save · Esc discards unsaved text");
-    if ui
-        .data_mut(|d| d.remove_temp::<bool>(row.list.with(("focus", row.id))))
-        .unwrap_or(false)
-    {
-        r.request_focus();
+struct EditField {
+    /// Why the last save failed.
+    error: Option<String>,
+    /// Focus the field (the editor was just opened).
+    focus: Local<bool>,
+}
+impl EditField {
+    fn show(
+        &self,
+        ui: &mut Ui,
+        title: &str,
+        text: &mut String,
+        placeholder: &str,
+        save: &mut bool,
+    ) {
+        let r = kit::invalid_scope(ui, self.error.as_deref(), |ui| {
+            kit::input(ui, title, text, placeholder)
+        })
+        .on_hover_text("Enter or leave the field to save · Esc discards unsaved text");
+        if self.focus.take().unwrap_or(false) {
+            r.request_focus();
+        }
+        *save |= kit::committed(ui, &r);
     }
-    *save |= kit::committed(ui, &r);
+}
+
+impl<T> Field<'_, T> {
+    /// Truncated text reads fine narrower; widgets and buttons do not.
+    fn is_text(&self) -> bool {
+        matches!(self.kind, Kind::Text { .. } | Kind::Edit { .. })
+    }
 }
 
 /// What one row shows.
@@ -795,31 +780,21 @@ struct RowView<'a, T> {
     index: usize,
     len: usize,
     id: Id,
-    list: egui::Id,
     editing: bool,
+    /// A phone-sized window: an edited row puts each field on a line of its own.
+    phone: bool,
     subtitle: Option<(String, Tone)>,
 }
 
-/// Column widths of one row.
-struct Layout {
-    /// Too narrow for one line: fixed-width columns move below.
-    stacked: bool,
-    /// One per column.
-    widths: Vec<f32>,
-}
 #[derive(Clone, Copy, PartialEq)]
-enum Line {
+enum Line_ {
     Main,
     Below,
 }
-impl Layout {
-    fn on<T>(&self, c: &Field<'_, T>, line: Line) -> bool {
-        let below = self.stacked && c.width.is_some();
-        below == (line == Line::Below)
-    }
-    fn width(&self, column: usize) -> f32 {
-        self.widths[column]
-    }
+/// Whether column `c` is on `line`: a stacked row moves the fixed-width columns below.
+fn on<T>(c: &Field<'_, T>, line: Line_, stacked: bool) -> bool {
+    let below = stacked && c.width.is_some();
+    below == (line == Line_::Below)
 }
 
 /// A move or delete asked from a row's actions.

@@ -279,13 +279,12 @@ fn clients(ui: &mut egui::Ui, cx: &mut UiCx, qr: &std::cell::Cell<Option<Id>>) {
                 id: Id::random(),
                 name: String::new(),
             },
-            |ui, c, width| {
+            |ui, c| {
                 let r = kit::input(
                     ui,
                     "name",
                     &mut c.name,
                     "Subscription link name, e.g. VPS Germany",
-                    width,
                 );
                 kit::submitted(ui, &r) && !c.name.trim().is_empty()
             },

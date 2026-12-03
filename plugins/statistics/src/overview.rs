@@ -268,31 +268,24 @@ fn servers_list(ui: &mut egui::Ui, snap: &Snapshot, live: &Traffic) {
             return;
         }
         const NUMBER: f32 = 90.;
+        let tracks = [
+            kit::Track::Fill(0.),
+            kit::Track::Fixed(NUMBER),
+            kit::Track::Fixed(NUMBER),
+        ];
         kit::list_header(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = theme::HORIZONTAL_GAP;
-            kit::cell(
-                ui,
-                ui.available_width() - 2. * (NUMBER + theme::HORIZONTAL_GAP),
-                |ui| {
-                    kit::caption(ui, "Server");
-                },
-            );
-            kit::cell_right(ui, NUMBER, |ui| kit::caption(ui, "This month"));
-            kit::cell_right(ui, NUMBER, |ui| kit::caption(ui, "All time"));
+            kit::Line::new(tracks).show(ui, |cells| {
+                cells.cell(|ui| kit::caption(ui, "Server"));
+                cells.right(|ui| kit::caption(ui, "This month"));
+                cells.right(|ui| kit::caption(ui, "All time"));
+            });
         });
         for (name, month, all) in &rows {
             kit::row(ui, ("server", name), false, |ui, _| {
-                kit::row_line(ui, theme::ROW, |ui| {
-                    let width = ui.available_width() - 2. * (NUMBER + theme::HORIZONTAL_GAP);
-                    kit::cell(ui, width, |ui| {
-                        kit::truncated(ui, egui::RichText::new(name), Some(name));
-                    });
-                    kit::cell_right(ui, NUMBER, |ui| {
-                        ui.label(total(*month)).on_hover_text(split(*month));
-                    });
-                    kit::cell_right(ui, NUMBER, |ui| {
-                        ui.label(total(*all)).on_hover_text(split(*all));
-                    });
+                kit::Line::new(tracks).height(theme::ROW).show(ui, |cells| {
+                    cells.cell(|ui| kit::truncated(ui, egui::RichText::new(name), Some(name)));
+                    cells.right(|ui| ui.label(total(*month)).on_hover_text(split(*month)));
+                    cells.right(|ui| ui.label(total(*all)).on_hover_text(split(*all)));
                 });
             });
         }

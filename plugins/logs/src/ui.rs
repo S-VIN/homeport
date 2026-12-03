@@ -153,8 +153,8 @@ fn empty(ui: &mut egui::Ui, title: &str, min: Level, hidden: usize) -> bool {
 /// Shared by every line: one font, the widths of the age and source columns.
 struct Columns {
     font: egui::FontId,
-    age: f32,
-    source: f32,
+    /// Age, source (the widest of either) and the text.
+    tracks: [kit::Track; 3],
     /// Too narrow for three columns: the age and source go above the text.
     stacked: bool,
 }
@@ -172,14 +172,17 @@ fn rows(ui: &mut egui::Ui, shown: &[Row]) {
     // The widest age and source, so every message starts at the same edge.
     const SOURCE_MAX: f32 = 140.;
     const MIN_TEXT: f32 = 320.;
-    let age = width(ui, "59\u{a0}min ago") + theme::SPACE_S;
+    let age = width(ui, "59\u{a0}min ago");
     let source = shown.iter().map(|r| width(ui, r.source)).fold(0., f32::max);
-    let source = source.min(SOURCE_MAX) + theme::SPACE_M;
+    let tracks = [
+        kit::Track::Fixed(age),
+        kit::Track::Fixed(source.min(SOURCE_MAX)),
+        kit::Track::Fill(MIN_TEXT),
+    ];
     let columns = Columns {
-        stacked: ui.available_width() - age - source < MIN_TEXT,
+        stacked: !kit::fits(ui, &tracks),
         font,
-        age,
-        source,
+        tracks,
     };
     // The scroll edge keeps an inset from the card's border.
     let inset = theme::INSET - theme::SPACE_S;
@@ -250,24 +253,10 @@ fn row(ui: &mut egui::Ui, c: &Columns, r: &Row, age: Option<String>) {
         return;
     }
     // Age and source on the left in the same type, so all share the first
-    // line; wrapped text keeps its own column.
-    let column = |ui: &mut egui::Ui, width: f32, add: &dyn Fn(&mut egui::Ui)| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, 0.),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(width);
-                add(ui);
-            },
-        );
-    };
-    ui.horizontal_top(|ui| {
-        column(ui, c.age, &|ui| {
-            ui.label(muted(age.as_deref().unwrap_or_default()));
-        });
-        column(ui, c.source, &|ui| {
-            ui.add(egui::Label::new(muted(r.source)).truncate());
-        });
-        kit::text_label(ui, text(ui.available_width(), false), true, false);
+    // line; wrapped text keeps its own column (the line grows with it).
+    kit::Line::new(c.tracks).height(0.).show(ui, |cells| {
+        cells.top(|ui| ui.label(muted(age.as_deref().unwrap_or_default())));
+        cells.top(|ui| ui.add(egui::Label::new(muted(r.source)).truncate()));
+        cells.top(|ui| kit::text_label(ui, text(ui.available_width(), false), true, false));
     });
 }

@@ -25,23 +25,17 @@ fn route(labels: &Labels, chain: &[String]) -> String {
 pub fn show(ui: &mut egui::Ui, cx: &mut UiCx, conns: &[Conn], online: bool, filter: &mut String) {
     let labels = cx.core().labels();
     let mut close_all = false;
-    ui.horizontal(|ui| {
-        let button = 104.;
-        let width = (ui.available_width() - button - theme::HORIZONTAL_GAP).max(80.);
-        kit::input(
-            ui,
-            "filter",
-            filter,
-            "Filter by host, rule or server",
-            width,
-        );
-        close_all = kit::Button::secondary("Close all")
-            .icon(Icon::Close)
-            .tone(kit::Tone::Danger)
-            .enabled(online && !conns.is_empty())
-            .show(ui)
-            .on_hover_text("Apps may reconnect automatically.")
-            .clicked();
+    kit::Line::new([kit::Track::Fill(80.), kit::Track::Auto]).show(ui, |cells| {
+        cells.cell(|ui| kit::input(ui, "filter", filter, "Filter by host, rule or server"));
+        cells.cell(|ui| {
+            close_all = kit::Button::secondary("Close all")
+                .icon(Icon::Close)
+                .tone(kit::Tone::Danger)
+                .enabled(online && !conns.is_empty())
+                .show(ui)
+                .on_hover_text("Apps may reconnect automatically.")
+                .clicked();
+        });
     });
     ui.add_space(theme::SPACE_M);
     if close_all {
@@ -115,8 +109,51 @@ pub fn show(ui: &mut egui::Ui, cx: &mut UiCx, conns: &[Conn], online: bool, filt
 /// Target and how it goes on the left, bytes and a close button on the right.
 fn row(ui: &mut egui::Ui, cx: &mut UiCx, c: &Conn, via: &str, online: bool) {
     kit::row(ui, ("conn", &c.id), false, |ui, _| {
-        kit::row_line(ui, 54., |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let tracks = [
+            kit::Track::Fill(40.),
+            kit::Track::Fixed(88.),
+            kit::Track::Fixed(theme::CONTROL),
+        ];
+        kit::Line::new(tracks).height(54.).show(ui, |cells| {
+            cells.cell(|ui| {
+                let lines = egui::vec2(ui.available_width(), 38.);
+                ui.allocate_ui_with_layout(lines, egui::Layout::top_down(egui::Align::Min), |ui| {
+                    let pal = kit::colors(ui);
+                    kit::truncated(
+                        ui,
+                        egui::RichText::new(&c.target).color(pal.foreground),
+                        Some(&c.target),
+                    );
+                    // Least telling last: a narrow row cuts the protocol first.
+                    // Not twice when an app rule matched it.
+                    let app = match format!("app:{}", c.process) {
+                        _ if c.process.is_empty() => String::new(),
+                        app if app == c.rule => String::new(),
+                        app => format!("{app} · "),
+                    };
+                    let detail = format!(
+                        "{app}{via} · {} · {} ago · {}",
+                        c.rule,
+                        kit::duration(c.started.elapsed().as_secs()),
+                        c.network
+                    );
+                    kit::truncated(
+                        ui,
+                        egui::RichText::new(&detail)
+                            .size(theme::SMALL)
+                            .color(pal.muted),
+                        Some(&detail),
+                    );
+                });
+            });
+            cells.cell(|ui| {
+                let lines = egui::vec2(ui.available_width(), 36.);
+                ui.allocate_ui_with_layout(lines, egui::Layout::top_down(egui::Align::Max), |ui| {
+                    kit::hint(ui, format!("↓ {}", kit::bytes(c.down)));
+                    kit::caption(ui, format!("↑ {}", kit::bytes(c.up)));
+                });
+            });
+            cells.cell(|ui| {
                 let close = kit::IconButton::new(Icon::Close, "Close this connection")
                     .enabled(online)
                     .emphasis(kit::Emphasis::Quiet)
@@ -125,48 +162,6 @@ fn row(ui: &mut egui::Ui, cx: &mut UiCx, c: &Conn, via: &str, online: bool) {
                 if close.clicked() {
                     cx.submit(("close", &c.id), Close(Some(c.id.clone())));
                 }
-                ui.allocate_ui_with_layout(
-                    egui::vec2(88., 36.),
-                    egui::Layout::top_down(egui::Align::Max),
-                    |ui| {
-                        kit::hint(ui, format!("↓ {}", kit::bytes(c.down)));
-                        kit::caption(ui, format!("↑ {}", kit::bytes(c.up)));
-                    },
-                );
-                let width = ui.available_width().max(40.);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, 38.),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(width);
-                        let pal = kit::colors(ui);
-                        kit::truncated(
-                            ui,
-                            egui::RichText::new(&c.target).color(pal.foreground),
-                            Some(&c.target),
-                        );
-                        // Least telling last: a narrow row cuts the protocol first.
-                        // Not twice when an app rule matched it.
-                        let app = match format!("app:{}", c.process) {
-                            _ if c.process.is_empty() => String::new(),
-                            app if app == c.rule => String::new(),
-                            app => format!("{app} · "),
-                        };
-                        let detail = format!(
-                            "{app}{via} · {} · {} ago · {}",
-                            c.rule,
-                            kit::duration(c.started.elapsed().as_secs()),
-                            c.network
-                        );
-                        kit::truncated(
-                            ui,
-                            egui::RichText::new(&detail)
-                                .size(theme::SMALL)
-                                .color(pal.muted),
-                            Some(&detail),
-                        );
-                    },
-                );
             });
         });
     });

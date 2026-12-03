@@ -165,6 +165,59 @@ impl SessionState {
     }
 }
 
+/// Typed state of a piece of UI in one window or browser tab: a draft, an
+/// open editor, a picked option. It is not saved and other sessions don't
+/// see it. A handle is cheap to copy into closures:
+/// `let kind = cx.local::<Kind>("rule-kind"); let k = kind.get_or(Kind::Domain); kind.set(k)`.
+pub struct Local<T> {
+    ctx: egui::Context,
+    id: egui::Id,
+    _value: std::marker::PhantomData<fn() -> T>,
+}
+impl<T> Clone for Local<T> {
+    fn clone(&self) -> Self {
+        Self {
+            ctx: self.ctx.clone(),
+            id: self.id,
+            _value: std::marker::PhantomData,
+        }
+    }
+}
+impl<T: Clone + Send + Sync + 'static> Local<T> {
+    pub fn get(&self) -> Option<T> {
+        self.ctx.data(|d| d.get_temp(self.id))
+    }
+    pub fn get_or(&self, default: T) -> T {
+        self.get().unwrap_or(default)
+    }
+    pub fn set(&self, value: T) {
+        self.ctx.data_mut(|d| d.insert_temp(self.id, value));
+    }
+    /// The value, now gone.
+    pub fn take(&self) -> Option<T> {
+        self.ctx.data_mut(|d| {
+            let value = d.get_temp(self.id);
+            d.remove::<T>(self.id);
+            value
+        })
+    }
+    pub fn clear(&self) {
+        self.ctx.data_mut(|d| d.remove::<T>(self.id));
+    }
+    /// `Some` sets, `None` clears.
+    pub fn put(&self, value: Option<T>) {
+        match value {
+            Some(v) => self.set(v),
+            None => self.clear(),
+        }
+    }
+}
+impl<T: Clone + Default + Send + Sync + 'static> Local<T> {
+    pub fn get_or_default(&self) -> T {
+        self.get().unwrap_or_default()
+    }
+}
+
 /// What plugin UI code gets each frame.
 pub struct UiCx<'a> {
     pub(crate) k: &'a Arc<Kernel>,
@@ -217,6 +270,18 @@ impl<'a> UiCx<'a> {
 
     pub fn snapshot(&self) -> &Snapshot {
         &self.snap
+    }
+    /// Typed state of this plugin's UI under `key` in this window or tab
+    /// (see [`Local`]); keys are local to the plugin, like [`Self::submit`]'s.
+    pub fn local<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: impl Hash + std::fmt::Debug,
+    ) -> Local<T> {
+        Local {
+            ctx: self.s.ctx.clone(),
+            id: egui::Id::unique((self.plugin, "local", key)),
+            _value: std::marker::PhantomData,
+        }
     }
     pub fn get<T: Send + Sync + 'static>(&self, s: &State<T>) -> Arc<T> {
         self.snap.get(s)
